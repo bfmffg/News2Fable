@@ -1,11 +1,17 @@
 import { existsSync } from "node:fs";
-import type { ZodType } from "zod";
+import type { ZodType, ZodTypeDef } from "zod";
 import { appConfig, describeProvider } from "@/lib/config";
 import { formatZodIssues, parseJsonFromText } from "@/lib/json";
 import { completeWithLlama, localModelExists } from "@/lib/llama";
 import { buildJsonRepairPrompt } from "@/lib/prompts";
 
 export type ResolvedProvider = "local" | "openai";
+
+/**
+ * 只约束输出类型 T：schema 允许带 `.default()`（输入侧字段可选、输出侧必填），
+ * 否则 `ZodType<T>` 会把 Input 默认成 Output，导致带 default 的 schema 无法传入。
+ */
+type OutputSchema<T> = ZodType<T, ZodTypeDef, unknown>;
 
 export function resolveProvider(): ResolvedProvider {
   const { provider } = appConfig;
@@ -109,7 +115,7 @@ async function completeRaw(input: {
 export async function completeJson<T>(input: {
   systemPrompt: string;
   userPrompt: string;
-  schema: ZodType<T>;
+  schema: OutputSchema<T>;
   jsonSchema: object;
   temperature: number;
   schemaName: string;
@@ -143,7 +149,7 @@ export async function completeJson<T>(input: {
 }
 
 function tryParse<T>(
-  schema: ZodType<T>,
+  schema: OutputSchema<T>,
   raw: string,
 ): { ok: true; data: T } | { ok: false; issues: string } {
   try {

@@ -1,0 +1,41 @@
+# dependencies
+/node_modules
+/.pnp
+.pnp.*
+.yarn/*
+!.yarn/patches
+!.yarn/plugins
+!.yarn/releases
+!.yarn/versions
+
+# next
+/.next/
+/out/
+
+# env
+.env
+.env*.local
+!.env.example
+
+# local GGUF weights (can be several GB)
+/models/*.gguf
+/models/*.bin
+/models/*.ggml
+
+# debug / os
+npm-debug.log*
+.DS_Store
+Thumbs.db
+*.log
+
+# typescript
+next-env.d.ts
+!.next-env.d.ts
+
+# ide
+.idea
+.vscode/*
+!.vscode/extensions.json
+
+# ai assistant workspace data
+.workbuddy-ai/

@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="News2Fable">
+  <rect width="64" height="64" rx="16" fill="#2f5d3a"/>
+  <path d="M16 18h22a8 8 0 0 1 8 8v24H24a8 8 0 0 0-8 8V18z" fill="#f6f1e6"/>
+  <path d="M24 22h16a6 6 0 0 1 6 6v20H30a6 6 0 0 0-6 6V22z" fill="#c4a35a"/>
+  <path d="M20 28h12M20 34h10" stroke="#2f5d3a" stroke-width="2" stroke-linecap="round"/>
+</svg>

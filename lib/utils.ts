@@ -24,12 +24,6 @@ export function isHttpUrl(value: string): boolean {
   }
 }
 
-export function fidelityBand(fidelity: number): "high" | "medium" | "playful" {
-  if (fidelity >= 90) return "high";
-  if (fidelity >= 50) return "medium";
-  return "playful";
-}
-
 export function suggestAge(mode: "fairy_tale" | "fable" | "humor_daily", fidelity: number): string {
   if (mode === "humor_daily") return "12岁以上";
   if (fidelity >= 90) return "10–14岁（时事讲解）";

@@ -1,8 +1,10 @@
 import { JSDOM } from "jsdom";
 import { Readability } from "@mozilla/readability";
 import { appConfig } from "@/lib/config";
-import { completeJson, temperatureForFidelity } from "@/lib/llm";
+import { verifyDraft } from "@/lib/grounding";
+import { completeJson } from "@/lib/llm";
 import {
+  buildFactExtractionRetryPrompt,
   buildFactExtractionSystemPrompt,
   buildFactExtractionUserPrompt,
 } from "@/lib/prompts";
@@ -10,8 +12,11 @@ import {
   ArticleSchema,
   EXTRACT_FACTS_JSON_SCHEMA,
   ExtractedFactsSchema,
+  FactDraftSchema,
   type Article,
   type ExtractedFacts,
+  type ExtractionMeta,
+  type FactDraft,
 } from "@/lib/types";
 import { isHttpUrl, truncateText } from "@/lib/utils";
 
@@ -72,17 +77,118 @@ function inferTitle(content: string): string {
   return firstLine ? firstLine.slice(0, 32) : "未命名新闻";
 }
 
-/** 第一阶段：只抽事实，不写故事。 */
-export async function extractFacts(article: Article): Promise<ExtractedFacts> {
-  return completeJson({
-    schemaName: "ExtractedFacts",
-    schema: ExtractedFactsSchema,
-    jsonSchema: EXTRACT_FACTS_JSON_SCHEMA,
-    systemPrompt: buildFactExtractionSystemPrompt(),
-    userPrompt: buildFactExtractionUserPrompt({
-      title: article.title,
-      content: article.content,
-    }),
-    temperature: temperatureForFidelity(100, 0.15),
-  });
+/**
+ * 难点 1：抽取阶段的业务校验。
+ * JSON 合法不等于抽取合格，这里补三条硬要求，不满足就带着问题让模型重出。
+ */
+function validateDraft(draft: FactDraft): string[] {
+  const issues: string[] = [];
+
+  if (draft.entities.length === 0) {
+    issues.push("entities 不能为空：至少要列出事件中的关键实体。");
+  }
+  if (draft.core_event.trim().length < 12) {
+    issues.push("core_event 太短，请用 2-3 句客观陈述核心事件。");
+  }
+
+  const evidenceBearing = [
+    ...draft.entities.map((item) => ({ label: `实体「${item.name}」`, evidence: item.evidence })),
+    ...draft.timeline.map((item) => ({ label: `时间线「${item.event.slice(0, 20)}」`, evidence: item.evidence })),
+    ...draft.numbers.map((item) => ({ label: `数字「${item.value}${item.unit}」`, evidence: item.evidence })),
+    ...draft.causal_links.map((item) => ({ label: `因果「${item.cause.slice(0, 16)}」`, evidence: item.evidence })),
+  ];
+  const missing = evidenceBearing.filter((item) => !item.evidence.trim());
+  // 允许个别条目缺证据（后续会被标为 unverified），但超过一半说明模型在凭印象写
+  if (evidenceBearing.length > 0 && missing.length * 2 > evidenceBearing.length) {
+    issues.push(
+      `超过一半的条目缺少 evidence（必须是原文逐字片段）：${missing
+        .slice(0, 8)
+        .map((item) => item.label)
+        .join("、")}`,
+    );
+  }
+
+  return issues;
+}
+
+export type ExtractionResult = {
+  facts: ExtractedFacts;
+  meta: ExtractionMeta;
+};
+
+/**
+ * 难点 1 的完整实现：抽取 → 服务端回原文定位 → 定位率不够就带着"错在哪"重抽。
+ *
+ * 注意这里不做任何故事化，输出只有事实。
+ */
+export async function extractFacts(article: Article): Promise<ExtractionResult> {
+  const started = Date.now();
+  const maxRounds = appConfig.extract.maxRounds;
+  const warnings: string[] = [];
+
+  let facts: ExtractedFacts | null = null;
+  let attemptsTotal = 0;
+  let rounds = 0;
+  let provider = "";
+  let model = "";
+  let previousRaw = "";
+  let lastUnverified: string[] = [];
+
+  for (let round = 1; round <= maxRounds; round += 1) {
+    rounds = round;
+
+    const result = await completeJson<FactDraft>({
+      schemaName: "FactDraft",
+      schema: FactDraftSchema,
+      jsonSchema: EXTRACT_FACTS_JSON_SCHEMA,
+      systemPrompt: buildFactExtractionSystemPrompt(),
+      userPrompt:
+        round === 1
+          ? buildFactExtractionUserPrompt({ title: article.title, content: article.content })
+          : buildFactExtractionRetryPrompt({
+              title: article.title,
+              content: article.content,
+              unverified: lastUnverified,
+              previous: previousRaw,
+            }),
+      // 抽取要稳定，不要创意
+      temperature: 0.1,
+      validate: validateDraft,
+    });
+
+    attemptsTotal += result.attempts;
+    provider = result.provider;
+    model = result.model;
+    previousRaw = result.raw.slice(0, 2500);
+
+    const verified = verifyDraft(result.data, article.content);
+    facts = verified.facts;
+    lastUnverified = verified.unverifiedEvidence;
+
+    if (facts.grounding.coverage >= appConfig.extract.acceptCoverage) break;
+    if (round < maxRounds) {
+      warnings.push(
+        `第 ${round} 轮证据定位率 ${Math.round(facts.grounding.coverage * 100)}%，低于 ${Math.round(
+          appConfig.extract.acceptCoverage * 100,
+        )}%，已带着未命中清单重抽。`,
+      );
+    }
+  }
+
+  if (!facts) {
+    throw new Error("事实抽取没有产出结果");
+  }
+
+  const finalFacts = ExtractedFactsSchema.parse(facts);
+  return {
+    facts: finalFacts,
+    meta: {
+      rounds,
+      attempts: attemptsTotal,
+      provider,
+      model,
+      duration_ms: Date.now() - started,
+      warnings: [...warnings, ...finalFacts.grounding.warnings],
+    },
+  };
 }

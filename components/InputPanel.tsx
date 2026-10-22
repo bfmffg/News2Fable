@@ -10,8 +10,16 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Slider } from "@/components/ui/slider";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
-import { AGE_HINT_LABELS, MODE_LABELS, type AgeHint, type GenerationMode } from "@/lib/types";
-import { cn, fidelityBand } from "@/lib/utils";
+import { buildFidelityPolicy } from "@/lib/fidelity";
+import {
+  AGE_HINT_LABELS,
+  MODE_LABELS,
+  NUMBER_POLICY_LABELS,
+  NAMING_POLICY_LABELS,
+  type AgeHint,
+  type GenerationMode,
+} from "@/lib/types";
+import { cn } from "@/lib/utils";
 
 export type InputState = {
   source: "text" | "url";
@@ -21,6 +29,8 @@ export type InputState = {
   fidelity: number;
   mode: GenerationMode;
   ageHint: AgeHint;
+  /** 机械核查始终开启；勾选后再额外调用一次模型做语义核查 */
+  deepCheck: boolean;
 };
 
 export const DEFAULT_INPUT: InputState = {
@@ -31,6 +41,7 @@ export const DEFAULT_INPUT: InputState = {
   fidelity: 85,
   mode: "fable",
   ageHint: "auto",
+  deepCheck: false,
 };
 
 const SAMPLE_NEWS = `城市图书馆宣布，从下周一起延长周末开放时间至晚上 9 点，并新增 20 个儿童阅读座位。馆长表示，调整是为了方便放学后的家庭使用，不额外收费。部分居民担心夜间噪声，馆方承诺增加巡视。`;
@@ -55,17 +66,6 @@ const MODE_META: Array<{
   { id: "humor_daily", icon: Newspaper, hint: "轻快段子，仍对齐事实" },
 ];
 
-function fidelityCopy(fidelity: number): { title: string; body: string } {
-  const band = fidelityBand(fidelity);
-  if (band === "high") {
-    return { title: "高度保留事实", body: "人名、时间、数字尽量原样留下，只换孩子能懂的说法。" };
-  }
-  if (band === "medium") {
-    return { title: "适度寓言化", body: "事件与结果不变，允许把机构、人物映射成角色。" };
-  }
-  return { title: "高度童话 / 幽默化", body: "包装可以夸张，但不能改写核心结局。" };
-}
-
 export function InputPanel({
   value,
   onChange,
@@ -76,7 +76,8 @@ export function InputPanel({
   onConvertAll,
 }: InputPanelProps) {
   const loading = busy !== "idle";
-  const guide = fidelityCopy(value.fidelity);
+  // 保真度预览直接来自服务端同一份策略实现，避免界面说法与实际行为不一致
+  const policy = buildFidelityPolicy(value.fidelity);
 
   return (
     <Card className="overflow-hidden">
@@ -139,10 +140,10 @@ export function InputPanel({
           />
         </div>
 
-        <div className="space-y-3">
+        <div className="space-y-3 rounded-xl border border-border bg-white/60 px-3 py-3">
           <div className="flex items-center justify-between gap-3">
             <Label>事实保真度 {value.fidelity}</Label>
-            <Badge variant="secondary">{guide.title}</Badge>
+            <Badge variant="secondary">{policy.ui.headline}</Badge>
           </div>
           <Slider
             value={[value.fidelity]}
@@ -157,7 +158,22 @@ export function InputPanel({
             <span>50 寓言化</span>
             <span>90 高保真</span>
           </div>
-          <p className="text-xs leading-5 text-muted-foreground">{guide.body}</p>
+          <p className="text-xs leading-5 text-muted-foreground">{policy.ui.body}</p>
+          <div className="flex flex-wrap gap-1">
+            {policy.ui.bullets.map((bullet) => (
+              <span
+                key={bullet}
+                className="rounded-full border border-border/80 bg-paper-deep/60 px-2 py-0.5 text-[10px] leading-4 text-ink-muted"
+              >
+                {bullet}
+              </span>
+            ))}
+          </div>
+          <div className="grid gap-1 text-[10px] leading-4 text-ink-muted">
+            <span>· {NUMBER_POLICY_LABELS[policy.numberPolicy]}</span>
+            <span>· {NAMING_POLICY_LABELS[policy.namingPolicy]}</span>
+            <span>· 采样温度 {policy.temperature.toFixed(2)}（越低越不容易自由发挥）</span>
+          </div>
         </div>
 
         <div className="space-y-2">
@@ -205,6 +221,22 @@ export function InputPanel({
             </SelectContent>
           </Select>
         </div>
+
+        <label className="flex cursor-pointer items-start gap-2 rounded-xl border border-border bg-white/60 px-3 py-2">
+          <input
+            type="checkbox"
+            className="mt-0.5 h-4 w-4 accent-[#2f5d3a]"
+            checked={value.deepCheck}
+            disabled={loading}
+            onChange={(event) => onChange({ ...value, deepCheck: event.target.checked })}
+          />
+          <span>
+            <span className="block text-xs font-medium text-ink">额外做一次模型语义核查</span>
+            <span className="mt-0.5 block text-[11px] leading-4 text-ink-muted">
+              机械核查（数字/实体/事件/因果/文风）始终开启；勾选后多调用一次模型，能发现改写过的因果。
+            </span>
+          </span>
+        </label>
 
         <div className="grid gap-2 sm:grid-cols-2">
           <Button type="button" variant="outline" onClick={onExtract} disabled={loading}>

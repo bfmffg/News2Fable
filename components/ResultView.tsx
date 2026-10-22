@@ -1,23 +1,34 @@
 "use client";
 
-import { Copy, Download, Loader2 } from "lucide-react";
+import { AlertTriangle, Copy, Download, Loader2 } from "lucide-react";
 import { toast } from "sonner";
 import { CharacterMappingTable } from "@/components/CharacterMapping";
+import { FactsPanel } from "@/components/FactsPanel";
+import { FidelityReport } from "@/components/FidelityReport";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { copyText, downloadMarkdown, factsToMarkdown, fableToMarkdown } from "@/lib/export";
-import { MODE_LABELS, type Article, type ExtractedFacts, type FableOutput } from "@/lib/types";
+import { copyText, downloadMarkdown, fableToMarkdown } from "@/lib/export";
+import {
+  FIDELITY_BAND_LABELS,
+  MODE_LABELS,
+  type Article,
+  type ExtractedFacts,
+  type ExtractionMeta,
+  type FableOutput,
+} from "@/lib/types";
+import { cn } from "@/lib/utils";
 
 type ResultViewProps = {
   busy: "idle" | "extracting" | "generating";
   article: Article | null;
   facts: ExtractedFacts | null;
+  extraction: ExtractionMeta | null;
   result: FableOutput | null;
 };
 
-export function ResultView({ busy, article, facts, result }: ResultViewProps) {
+export function ResultView({ busy, article, facts, extraction, result }: ResultViewProps) {
   const handleCopy = async () => {
     if (!result) return;
     await copyText(fableToMarkdown(result));
@@ -30,6 +41,13 @@ export function ResultView({ busy, article, facts, result }: ResultViewProps) {
     toast.success("已导出 Markdown 文件");
   };
 
+  const scoreTone =
+    result?.fact_check.level === "pass"
+      ? "bg-moss/10 text-moss"
+      : result?.fact_check.level === "warn"
+        ? "bg-amber-100 text-amber-700"
+        : "bg-red-100 text-red-700";
+
   return (
     <Card className="min-h-[520px]">
       <CardHeader className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
@@ -37,9 +55,9 @@ export function ResultView({ busy, article, facts, result }: ResultViewProps) {
           <CardTitle>{result?.title || article?.title || "生成结果"}</CardTitle>
           <CardDescription>
             {result
-              ? "故事已按抽取事实生成，可复制或导出。"
+              ? "故事已按抽取事实生成，可在「保真核查」里逐项验收。"
               : facts
-                ? "事实已抽出。确认无误后点击「生成故事」。"
+                ? "事实已抽出。先核对标黄条目，再点击「生成故事」。"
                 : "结果会出现在这里。"}
           </CardDescription>
         </div>
@@ -61,25 +79,41 @@ export function ResultView({ busy, article, facts, result }: ResultViewProps) {
           <div className="flex min-h-[280px] flex-col items-center justify-center gap-3 text-ink-muted">
             <Loader2 className="h-8 w-8 animate-spin text-moss" />
             <p className="text-sm">
-              {busy === "extracting" ? "正在提取正文并抽取关键事实…" : "正在根据事实编写结构化故事…"}
+              {busy === "extracting"
+                ? "正在抽取事实，并回原文逐条定位证据…"
+                : "正在写故事骨架 → 成篇 → 一致性核查…"}
             </p>
             <p className="max-w-sm text-center text-xs">
-              首次加载本地 GGUF 可能需要 10–60 秒，之后会走单例缓存。
+              首次加载本地 GGUF 可能需要 10–60 秒；高保真模式会用低温采样，速度略慢。
             </p>
           </div>
         ) : result ? (
           <div className="space-y-4">
             <div className="flex flex-wrap gap-2">
               <Badge>{MODE_LABELS[result.mode]}</Badge>
-              <Badge variant="secondary">保真度 {result.fidelity_used}</Badge>
+              <Badge variant="secondary">
+                保真度 {result.fidelity_used} · {FIDELITY_BAND_LABELS[result.fidelity_policy.band]}
+              </Badge>
               <Badge variant="outline">建议年龄 {result.age_suggestion}</Badge>
+              <span className={cn("rounded-full px-2.5 py-0.5 text-xs font-medium", scoreTone)}>
+                核查 {result.fact_check.score}
+              </span>
             </div>
+
+            {result.generation.degraded ? (
+              <p className="flex items-start gap-2 rounded-xl border border-amber-400/60 bg-amber-50 px-3 py-2 text-xs leading-5 text-amber-800">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                完整故事生成失败，当前正文由结构段落拼接而成，读起来可能不够连贯。
+              </p>
+            ) : null}
+
             <Tabs defaultValue="story">
               <TabsList className="flex flex-wrap">
                 <TabsTrigger value="story">完整故事</TabsTrigger>
                 <TabsTrigger value="structure">结构</TabsTrigger>
                 <TabsTrigger value="mapping">角色映射</TabsTrigger>
                 <TabsTrigger value="facts">抽取事实</TabsTrigger>
+                <TabsTrigger value="check">保真核查</TabsTrigger>
               </TabsList>
               <TabsContent value="story">
                 <article className="rounded-2xl bg-paper-deep/60 px-5 py-6 font-serif text-[17px] leading-8 text-ink">
@@ -99,10 +133,20 @@ export function ResultView({ busy, article, facts, result }: ResultViewProps) {
                 <Section title="寓意" body={result.moral} />
               </TabsContent>
               <TabsContent value="mapping">
-                <CharacterMappingTable items={result.character_mapping} />
+                <CharacterMappingTable
+                  items={result.character_mapping}
+                  entities={result.extracted_facts.entities.map((entity) => entity.name)}
+                />
               </TabsContent>
               <TabsContent value="facts">
-                <FactsBlock facts={result.extracted_facts} />
+                <FactsPanel facts={result.extracted_facts} />
+              </TabsContent>
+              <TabsContent value="check">
+                <FidelityReport
+                  policy={result.fidelity_policy}
+                  report={result.fact_check}
+                  generation={result.generation}
+                />
               </TabsContent>
             </Tabs>
           </div>
@@ -116,11 +160,21 @@ export function ResultView({ busy, article, facts, result }: ResultViewProps) {
                 </a>
               </p>
             ) : null}
-            <FactsBlock facts={facts} />
+            {extraction?.warnings.length ? (
+              <ul className="space-y-1 rounded-xl border border-amber-400/50 bg-amber-50 px-3 py-2">
+                {extraction.warnings.map((warning) => (
+                  <li key={warning} className="flex gap-1.5 text-[11px] leading-5 text-amber-800">
+                    <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" />
+                    {warning}
+                  </li>
+                ))}
+              </ul>
+            ) : null}
+            <FactsPanel facts={facts} />
           </div>
         ) : (
           <div className="flex min-h-[280px] items-center justify-center rounded-2xl border border-dashed border-border bg-paper-deep/40 px-6 text-center text-sm text-ink-muted">
-            从左侧输入一篇新闻。系统会先抽出 JSON 事实，再生成 title / beginning / conflict / resolution / moral。
+            从左侧输入一篇新闻。系统会先抽出带原文证据的结构化事实，再按保真度生成故事。
           </div>
         )}
       </CardContent>
@@ -134,13 +188,5 @@ function Section({ title, body }: { title: string; body: string }) {
       <h4 className="mb-2 font-serif text-base">{title}</h4>
       <p className="text-sm leading-7 text-ink">{body}</p>
     </section>
-  );
-}
-
-function FactsBlock({ facts }: { facts: ExtractedFacts }) {
-  return (
-    <pre className="overflow-x-auto whitespace-pre-wrap rounded-xl bg-ink px-4 py-3 text-xs leading-6 text-gold-soft">
-      {factsToMarkdown(facts)}
-    </pre>
   );
 }

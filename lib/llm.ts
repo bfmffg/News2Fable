@@ -1,43 +1,54 @@
 import { existsSync } from "node:fs";
 import type { ZodType, ZodTypeDef } from "zod";
-import { appConfig, describeProvider } from "@/lib/config";
+import { appConfig, describeProvider, type LlmProviderId } from "@/lib/config";
+import { buildFidelityPolicy } from "@/lib/fidelity";
 import { formatZodIssues, parseJsonFromText } from "@/lib/json";
-import { completeWithLlama, localModelExists } from "@/lib/llama";
-import { buildJsonRepairPrompt } from "@/lib/prompts";
+import { buildJsonRepairPrompt, buildTextRetryPrompt } from "@/lib/prompts";
+import { getProvider, getProviderStatusList, LlmError, resolveProviderId } from "@/lib/provider";
 
-export type ResolvedProvider = "local" | "openai";
+export { LlmError };
 
 /**
- * 只约束输出类型 T：schema 允许带 `.default()`（输入侧字段可选、输出侧必填），
+ * 只约束输出类型 T：schema 允许带 `.default()`（输入侧可选、输出侧必填），
  * 否则 `ZodType<T>` 会把 Input 默认成 Output，导致带 default 的 schema 无法传入。
  */
 type OutputSchema<T> = ZodType<T, ZodTypeDef, unknown>;
 
-export function resolveProvider(): ResolvedProvider {
-  const { provider } = appConfig;
-  if (provider === "openai") {
-    assertOpenAiConfigured();
-    return "openai";
+/** 模型输出既不是合法 JSON、也不满足 Zod / 业务约束时抛出。 */
+export class StructuredOutputError extends Error {
+  readonly code = "MODEL_OUTPUT_INVALID";
+  readonly issues: string[];
+  readonly raw: string;
+  readonly schemaName: string;
+
+  constructor(input: { schemaName: string; issues: string[]; raw: string }) {
+    super(`模型输出无法通过 ${input.schemaName} 校验`);
+    this.name = "StructuredOutputError";
+    this.schemaName = input.schemaName;
+    this.issues = input.issues;
+    this.raw = input.raw;
   }
-  if (provider === "local") {
-    return "local";
-  }
-  if (localModelExists()) return "local";
-  if (appConfig.openai.apiKey) return "openai";
-  throw new Error("auto 模式下既没有本地 GGUF，也没有配置 OPENAI_API_KEY。");
 }
 
-function assertOpenAiConfigured() {
-  if (!appConfig.openai.apiKey) {
-    throw new Error("已选择 OpenAI 兼容接口，但未设置 OPENAI_API_KEY。");
-  }
+export type StructuredResult<T> = {
+  data: T;
+  attempts: number;
+  repaired: boolean;
+  provider: string;
+  model: string;
+  durationMs: number;
+  raw: string;
+};
+
+export function resolveProvider(): LlmProviderId {
+  return resolveProviderId();
 }
 
 export function getLlmPublicStatus() {
   const configured = appConfig.provider;
-  let active: ResolvedProvider | "unconfigured" = "unconfigured";
+  let active: LlmProviderId | "unconfigured" = "unconfigured";
   try {
-    active = resolveProvider();
+    active = resolveProviderId();
   } catch {
     active = "unconfigured";
   }
@@ -46,6 +57,7 @@ export function getLlmPublicStatus() {
     configured,
     active,
     label: active === "unconfigured" ? "未配置模型" : describeProvider(active),
+    providers: getProviderStatusList(),
     local: {
       path: appConfig.llama.modelPath,
       exists: existsSync(appConfig.llama.modelPath),
@@ -55,97 +67,152 @@ export function getLlmPublicStatus() {
       model: appConfig.openai.model,
       baseUrl: appConfig.openai.baseUrl,
     },
-  };
-}
-
-async function completeOpenAi(input: {
-  systemPrompt: string;
-  userPrompt: string;
-  temperature: number;
-}): Promise<string> {
-  assertOpenAiConfigured();
-  const response = await fetch(`${appConfig.openai.baseUrl}/chat/completions`, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${appConfig.openai.apiKey}`,
-      "Content-Type": "application/json",
+    llamaServer: {
+      ready: Boolean(appConfig.llamaServer.baseUrl),
+      baseUrl: appConfig.llamaServer.baseUrl,
+      model: appConfig.llamaServer.model,
     },
-    body: JSON.stringify({
-      model: appConfig.openai.model,
-      temperature: input.temperature,
-      response_format: { type: "json_object" },
-      messages: [
-        { role: "system", content: input.systemPrompt },
-        { role: "user", content: input.userPrompt },
-      ],
-    }),
-  });
-
-  if (!response.ok) {
-    const detail = await response.text();
-    throw new Error(`OpenAI 兼容接口失败（${response.status}）：${detail.slice(0, 400)}`);
-  }
-
-  const data = (await response.json()) as {
-    choices?: Array<{ message?: { content?: string } }>;
+    limits: {
+      timeoutMs: appConfig.llm.timeoutMs,
+      maxAttempts: appConfig.llm.maxAttempts,
+    },
   };
-  const content = data.choices?.[0]?.message?.content;
-  if (!content) {
-    throw new Error("OpenAI 兼容接口没有返回 content");
-  }
-  return content;
 }
 
-async function completeRaw(input: {
-  systemPrompt: string;
-  userPrompt: string;
-  temperature: number;
-  jsonSchema?: Record<string, unknown>;
-}): Promise<string> {
-  const provider = resolveProvider();
-  if (provider === "local") {
-    return completeWithLlama(input);
-  }
-  return completeOpenAi(input);
+function truncateForPrompt(text: string, max = 3000): string {
+  return text.length <= max ? text : `${text.slice(0, max)}\n…（已截断）`;
 }
 
 /**
- * 统一的结构化补全：本地语法约束 + Zod 校验；失败后自动修复一次。
+ * 难点 5：严格的结构化调用。
+ *
+ * 1) 第一次调用直接拿 JSON；
+ * 2) 解析 / Zod / 业务校验任一失败，把「具体问题」回灌给模型再试一次（温度降低）；
+ * 3) 仍然失败就抛出 StructuredOutputError，把问题清单和原始输出带到 API，前端能看到原因。
+ *
+ * validate 钩子让上层能加业务约束（例如「必须至少有一个实体」「映射必须覆盖实体」），
+ * 这些约束同样会触发重试，而不是静默接受残缺结果。
  */
 export async function completeJson<T>(input: {
-  systemPrompt: string;
-  userPrompt: string;
+  schemaName: string;
   schema: OutputSchema<T>;
   jsonSchema: object;
+  systemPrompt: string;
+  userPrompt: string;
   temperature: number;
-  schemaName: string;
-}): Promise<T> {
+  maxAttempts?: number;
+  validate?: (data: T) => string[];
+}): Promise<StructuredResult<T>> {
+  const provider = getProvider();
   const jsonSchema = input.jsonSchema as Record<string, unknown>;
-  const first = await completeRaw({
-    systemPrompt: input.systemPrompt,
-    userPrompt: input.userPrompt,
-    temperature: input.temperature,
-    jsonSchema,
+  const maxAttempts = input.maxAttempts ?? appConfig.llm.maxAttempts;
+  const issues: string[] = [];
+  let lastRaw = "";
+  const started = Date.now();
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    const userPrompt =
+      attempt === 1
+        ? input.userPrompt
+        : buildJsonRepairPrompt({
+            schemaName: input.schemaName,
+            raw: truncateForPrompt(lastRaw),
+            issues: issues.join("\n\n"),
+          });
+
+    const result = await provider.complete({
+      systemPrompt: input.systemPrompt,
+      userPrompt,
+      temperature: attempt === 1 ? input.temperature : Math.min(input.temperature, 0.15),
+      jsonSchema,
+      jsonMode: true,
+    });
+    lastRaw = result.text;
+
+    const parsed = tryParse(input.schema, result.text);
+    if (!parsed.ok) {
+      issues.push(`第 ${attempt} 次输出解析失败：\n${parsed.issues}`);
+      continue;
+    }
+
+    const semanticIssues = input.validate?.(parsed.data) ?? [];
+    if (semanticIssues.length > 0) {
+      issues.push(`第 ${attempt} 次输出不满足业务约束：\n${semanticIssues.join("\n")}`);
+      continue;
+    }
+
+    return {
+      data: parsed.data,
+      attempts: attempt,
+      repaired: attempt > 1,
+      provider: result.provider,
+      model: result.model,
+      durationMs: Date.now() - started,
+      raw: result.text,
+    };
+  }
+
+  throw new StructuredOutputError({
+    schemaName: input.schemaName,
+    issues,
+    raw: lastRaw,
   });
+}
 
-  const parsed = tryParse(input.schema, first);
-  if (parsed.ok) return parsed.data;
+/**
+ * 纯文本补全（用于写 full_story）。
+ * 故事不适合塞进 JSON 转义，所以走纯文本 + 长度/空值重试；
+ * 结构化字段（title/beginning/...）仍然走 completeJson。
+ */
+export async function completeText(input: {
+  systemPrompt: string;
+  userPrompt: string;
+  temperature: number;
+  maxTokens?: number;
+  minChars?: number;
+  maxAttempts?: number;
+  label?: string;
+}): Promise<{ text: string; attempts: number; provider: string; model: string }> {
+  const provider = getProvider();
+  const minChars = input.minChars ?? 200;
+  const maxAttempts = input.maxAttempts ?? appConfig.llm.maxAttempts;
+  let previous = "";
+  let issues = "";
 
-  const repaired = await completeRaw({
-    systemPrompt: input.systemPrompt,
-    userPrompt: buildJsonRepairPrompt({
-      schemaName: input.schemaName,
-      raw: first,
-      issues: parsed.issues,
-    }),
-    temperature: Math.min(input.temperature, 0.2),
-    jsonSchema,
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    const userPrompt =
+      attempt === 1
+        ? input.userPrompt
+        : buildTextRetryPrompt({
+            label: input.label ?? "文本",
+            previous: truncateForPrompt(previous, 1200),
+            issues,
+          });
+
+    const result = await provider.complete({
+      systemPrompt: input.systemPrompt,
+      userPrompt,
+      temperature: attempt === 1 ? input.temperature : Math.max(0.2, input.temperature - 0.2),
+      maxTokens: input.maxTokens,
+      jsonMode: false,
+    });
+
+    const text = result.text.trim();
+    previous = text;
+    if (text.length >= minChars) {
+      return { text, attempts: attempt, provider: result.provider, model: result.model };
+    }
+    issues =
+      text.length === 0
+        ? "上一次输出为空。"
+        : `上一次输出只有 ${text.length} 字，少于要求的 ${minChars} 字，内容被截断或过于简略。`;
+  }
+
+  throw new StructuredOutputError({
+    schemaName: input.label ?? "Text",
+    issues: [issues || "输出为空"],
+    raw: previous,
   });
-
-  const second = tryParse(input.schema, repaired);
-  if (second.ok) return second.data;
-
-  throw new Error(`模型 JSON 校验失败：\n${second.issues}`);
 }
 
 function tryParse<T>(
@@ -165,8 +232,7 @@ function tryParse<T>(
   }
 }
 
-export function temperatureForFidelity(fidelity: number, base = appConfig.llama.temperature): number {
-  if (fidelity >= 90) return Math.min(base, 0.25);
-  if (fidelity >= 50) return Math.min(0.55, Math.max(base, 0.35));
-  return Math.max(base, 0.7);
+/** 兼容旧调用点：温度现在由 fidelity 策略统一决定。 */
+export function temperatureForFidelity(fidelity: number): number {
+  return buildFidelityPolicy(fidelity).temperature;
 }

@@ -1,6 +1,8 @@
 import { HistoryItemSchema, type FableOutput, type HistoryItem } from "@/lib/types";
 
-const STORAGE_KEY = "news2fable.history.v1";
+// v2：输出结构新增了 grounding / fidelity_policy / fact_check，
+// 旧记录无法通过校验，直接换 key，避免用残缺数据渲染新界面。
+const STORAGE_KEY = "news2fable.history.v2";
 const MAX_ITEMS = 20;
 
 export function loadHistory(): HistoryItem[] {

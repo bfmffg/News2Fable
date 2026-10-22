@@ -9,8 +9,27 @@
 ## 核心流程
 
 1. **抽取正文**：粘贴文本，或服务端用 `@mozilla/readability` + `jsdom` 抓取 URL。
-2. **事实抽取**：模型只输出 `who / what / when / where / why / key_events / numbers_and_quotes / uncertain`。
-3. **故事生成**：基于抽取结果 + 保真度 + 模式，输出：
+2. **事实抽取**（`lib/extractor.ts`）：模型只输出结构化事实，每条都带 `evidence`（原文逐字片段）：
+
+```json
+{
+  "headline": "",
+  "core_event": "",
+  "entities": [{ "name": "", "type": "person|organization|place|group|other", "role": "", "evidence": "" }],
+  "timeline": [{ "time": "", "event": "", "evidence": "" }],
+  "numbers": [{ "value": "", "unit": "", "meaning": "", "evidence": "" }],
+  "causal_links": [{ "cause": "", "effect": "", "evidence": "" }],
+  "disputes": [{ "topic": "", "positions": [], "evidence": "" }],
+  "uncertain": []
+}
+```
+
+3. **证据定位**（`lib/grounding.ts`）：服务端把每条 `evidence` 拿回正文做逐字/近似匹配，算出 `grounding.coverage`。定位不到的条目标黄；数字类事实若正文里找不到，直接剔除。定位率低于阈值时，带着「哪几条找不到」重抽一轮。
+4. **故事骨架**（`lib/generator.ts`）：按 `fidelity` 策略 + 模式生成 `title / beginning / conflict / resolution / moral / character_mapping`，并校验映射覆盖率，不达标就带缺失清单重试。
+5. **成篇**：单独一次调用把骨架写成连贯的 `full_story`（纯文本，不是结构拼接），并检查长度与新闻腔。
+6. **一致性核查**（`lib/consistency.ts`）：数字、实体出场、事件覆盖、因果、争议、文风、成篇性七项确定性打分；不通过则带问题重写一次。
+
+输出结构：
 
 ```json
 {
@@ -19,14 +38,26 @@
   "conflict": "",
   "resolution": "",
   "moral": "",
-  "character_mapping": [{ "real_entity": "", "fable_role": "", "description": "" }],
+  "character_mapping": [
+    {
+      "real_entity": "",
+      "fable_role": "",
+      "relation_basis": "power|interest|behavior|function",
+      "power_position": "",
+      "interest": "",
+      "description": ""
+    }
+  ],
   "full_story": "",
   "fidelity_used": 85,
-  "extracted_facts": {}
+  "fidelity_policy": {},
+  "extracted_facts": {},
+  "fact_check": {},
+  "generation": {}
 }
 ```
 
-提示词全部集中在 `lib/prompts.ts`。Zod schema 在 `lib/types.ts`。本地模型由 `lib/llama.ts` 单例缓存。
+提示词全部集中在 `lib/prompts.ts`，按 `fidelity` / `mode` / `age` 动态组装。Zod schema 在 `lib/types.ts`。模型后端抽象在 `lib/provider.ts`。
 
 ## 环境要求
 
@@ -91,7 +122,7 @@ huggingface-cli download Qwen/Qwen2.5-7B-Instruct-GGUF qwen2.5-7b-instruct-q4_k_
 ```bash
 LLM_PROVIDER=local
 LLAMA_MODEL_PATH=./models/qwen2.5-7b-instruct-q4_k_m.gguf
-LLAMA_CONTEXT_SIZE=4096
+LLAMA_CONTEXT_SIZE=8192
 LLAMA_GPU_LAYERS=0
 ```
 
@@ -103,19 +134,24 @@ CPU 可把 `LLAMA_GPU_LAYERS` 保持 `0`。有独显再逐步加大。
 
 | 变量 | 说明 |
 | --- | --- |
-| `LLM_PROVIDER` | `local` / `openai` / `auto` |
+| `LLM_PROVIDER` | `local` / `openai` / `llama_server` / `auto` |
 | `LLAMA_MODEL_PATH` | GGUF 路径 |
-| `LLAMA_CONTEXT_SIZE` | 上下文长度，7B Q4 建议 4096 |
+| `LLAMA_CONTEXT_SIZE` | 上下文长度，7B Q4 建议 8192 |
 | `LLAMA_GPU_LAYERS` | GPU 卸载层数，`0` 为纯 CPU，`-1` 尽量全卸载 |
-| `LLAMA_MAX_TOKENS` | 单次生成上限 |
-| `LLAMA_TEMPERATURE` | 基础温度，高保真时会再压低 |
+| `LLAMA_MAX_TOKENS` | 单次生成上限（采样温度由 fidelity 策略决定，不单独配置） |
 | `OPENAI_API_KEY` | OpenAI 兼容接口密钥 |
 | `OPENAI_BASE_URL` | 默认 `https://api.openai.com/v1`，也可指向 LM Studio / vLLM / Ollama |
 | `OPENAI_MODEL` | 备用模型名 |
+| `LLAMA_SERVER_BASE_URL` | 独立 llama.cpp server 地址，如 `http://127.0.0.1:8080/v1` |
+| `LLAMA_SERVER_MODEL` | llama.cpp server 的模型名（默认 `local-model`） |
 | `EXTRACT_TIMEOUT_MS` | 抓取新闻超时 |
-| `ARTICLE_MAX_CHARS` | 送入模型的正文截断长度 |
+| `ARTICLE_MAX_CHARS` | 送入模型的正文截断长度（默认 5000，和上下文预算匹配） |
+| `LLM_TIMEOUT_MS` | 单次模型调用超时 |
+| `LLM_MAX_ATTEMPTS` | 结构化输出最多尝试次数（含修复重试） |
+| `EXTRACT_MAX_ROUNDS` | 证据定位率过低时的重抽轮数 |
+| `EXTRACT_ACCEPT_COVERAGE` | 定位率达到该值即停止重抽（默认 0.7） |
 
-`auto`：本地 GGUF 文件存在就用本地，否则回退到 OpenAI 兼容接口。
+`auto`：本地 GGUF 文件存在就用本地，否则回退到 OpenAI 兼容接口，再否则用 llama.cpp server。
 
 ## 本地运行
 
@@ -142,13 +178,15 @@ npm start
 
 ## 保真度
 
-| 区间 | 行为 |
-| --- | --- |
-| 90–100 | 高度保留事实：人名、时间、数字尽量原样，只换孩子能懂的说法 |
-| 50–80 | 适度寓言化：事件与结果不变，允许角色映射 |
-| 0–40 | 高度童话化 / 幽默化：包装可以夸张，但不能改写核心结局 |
+`fidelity` 不是一句提示词，而是由 `lib/fidelity.ts` 换算成的策略对象，同时控制提示词约束强度、采样温度、数字/命名策略，以及生成后核查的通过线。
 
-生成模式：童话、寓言、幽默日报。界面还提供年龄建议、一键复制 / 导出 Markdown、浏览器 `localStorage` 历史。
+| 区间 | 提示词约束 | 数字 | 命名 | 温度 |
+| --- | --- | --- | --- | --- |
+| 90–100 | 只换包装，禁止新增事件/对话/数据 | 逐字保留，不得四舍五入 | 保留真名，映射只解释角色功能 | 0.14–0.26 |
+| 50–89 | 可映射角色，事件顺序与结果不变 | 可改写但需可回指 | 允许映射为角色 | 0.34–0.54 |
+| 0–49 | 可大幅拟人夸张，禁止新增关键事实 | 可意象化，需留回溯线索 | 可自由命名 | 0.72–0.88 |
+
+生成模式：童话、寓言、幽默日报。界面可查看抽取事实（含原文引证）、角色映射（含映射依据与理由）、保真度策略与逐项核查结果，并支持复制 / 导出 Markdown、浏览器 `localStorage` 历史。
 
 ## 免责声明
 
@@ -162,24 +200,31 @@ npm start
 ```text
 news2fable/
 ├── app/
-│   ├── page.tsx                 # 主界面
+│   ├── page.tsx                 # 主界面（两阶段编排）
 │   ├── layout.tsx
 │   ├── api/
-│   │   ├── extract/route.ts     # 新闻提取 + 事实抽取
-│   │   ├── generate/route.ts    # 童话生成
-│   │   └── status/route.ts      # 模型配置状态
+│   │   ├── extract/route.ts     # 抓正文 + 抽事实（含证据定位）
+│   │   ├── generate/route.ts    # 事实 → 骨架 → 成篇 → 核查
+│   │   └── status/route.ts      # 模型后端状态
 │   └── globals.css
 ├── lib/
+│   ├── provider.ts              # 后端抽象：local / openai / llama_server
+│   ├── llm.ts                   # 结构化补全（多轮修复）+ 纯文本补全
 │   ├── llama.ts                 # node-llama-cpp 单例
-│   ├── llm.ts                   # 本地 / OpenAI 统一入口
-│   ├── extractor.ts
-│   ├── generator.ts
-│   ├── prompts.ts
-│   └── types.ts                 # Zod + TypeScript
+│   ├── extractor.ts             # 第一阶段：抽取 + 重抽
+│   ├── generator.ts             # 第二阶段：骨架 → 成篇 → 核查 → 重写
+│   ├── grounding.ts             # 原文证据定位与幻觉数字剔除
+│   ├── consistency.ts           # 生成后确定性核查
+│   ├── fidelity.ts              # 保真度策略（提示词 + 阈值 + 温度）
+│   ├── prompts.ts               # 全部提示词，按参数动态组装
+│   ├── api-error.ts             # 错误码 → HTTP 状态与提示
+│   └── types.ts                 # Zod + JSON Schema + TypeScript
 ├── components/
 │   ├── InputPanel.tsx
 │   ├── ResultView.tsx
-│   └── CharacterMapping.tsx
+│   ├── FactsPanel.tsx           # 抽取事实 + 原文引证
+│   ├── CharacterMapping.tsx     # 映射依据与理由
+│   └── FidelityReport.tsx       # 保真度策略 + 逐项核查
 ├── models/                      # GGUF（gitignore）
 ├── .env.example
 └── package.json

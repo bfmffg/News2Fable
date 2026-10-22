@@ -7,19 +7,27 @@ import { HistoryPanel } from "@/components/HistoryPanel";
 import { DEFAULT_INPUT, InputPanel, type InputState } from "@/components/InputPanel";
 import { ResultView } from "@/components/ResultView";
 import { Badge } from "@/components/ui/badge";
-import { getJson, postJson } from "@/lib/client-api";
+import { ApiError, getJson, postJson } from "@/lib/client-api";
 import { clearHistory, deleteHistoryItem, loadHistory, saveHistoryItem } from "@/lib/history";
-import type { Article, ExtractedFacts, ExtractResponse, FableOutput, HistoryItem } from "@/lib/types";
+import type {
+  Article,
+  ExtractedFacts,
+  ExtractResponse,
+  ExtractionMeta,
+  FableOutput,
+  HistoryItem,
+} from "@/lib/types";
 
 type BusyState = "idle" | "extracting" | "generating";
 
 type StatusPayload = {
   llm: {
     configured: string;
-    active: "local" | "openai" | "unconfigured";
+    active: "local" | "openai" | "llama_server" | "unconfigured";
     label: string;
     local: { path: string; exists: boolean };
     openai: { ready: boolean; model: string };
+    llamaServer: { ready: boolean; baseUrl: string };
   };
   localModel: {
     exists: boolean;
@@ -27,11 +35,22 @@ type StatusPayload = {
   };
 };
 
+/** 把服务端的错误码翻译成用户能操作的提示。 */
+function toastError(error: unknown, fallback: string) {
+  if (error instanceof ApiError) {
+    const description = [error.hint, error.detail?.split("\n")[0]].filter(Boolean).join(" · ");
+    toast.error(error.message, description ? { description, duration: 8000 } : undefined);
+    return;
+  }
+  toast.error(error instanceof Error ? error.message : fallback);
+}
+
 export default function HomePage() {
   const [input, setInput] = useState<InputState>(DEFAULT_INPUT);
   const [busy, setBusy] = useState<BusyState>("idle");
   const [article, setArticle] = useState<Article | null>(null);
   const [facts, setFacts] = useState<ExtractedFacts | null>(null);
+  const [extraction, setExtraction] = useState<ExtractionMeta | null>(null);
   const [result, setResult] = useState<FableOutput | null>(null);
   const [history, setHistory] = useState<HistoryItem[]>([]);
   const [status, setStatus] = useState<StatusPayload | null>(null);
@@ -43,7 +62,11 @@ export default function HomePage() {
       .catch(() => setStatus(null));
   }, []);
 
-  const extractNews = useCallback(async (): Promise<{ article: Article; facts: ExtractedFacts }> => {
+  const extractNews = useCallback(async (): Promise<{
+    article: Article;
+    facts: ExtractedFacts;
+    extraction: ExtractionMeta;
+  }> => {
     if (input.source === "url" && !input.url.trim()) {
       throw new Error("请填写新闻 URL");
     }
@@ -58,8 +81,9 @@ export default function HomePage() {
     });
     setArticle(payload.article);
     setFacts(payload.extracted_facts);
+    setExtraction(payload.extraction);
     setResult(null);
-    return { article: payload.article, facts: payload.extracted_facts };
+    return { article: payload.article, facts: payload.extracted_facts, extraction: payload.extraction };
   }, [input]);
 
   const generateStory = useCallback(
@@ -71,6 +95,7 @@ export default function HomePage() {
         fidelity: input.fidelity,
         mode: input.mode,
         age_hint: input.ageHint,
+        fact_check: input.deepCheck ? "llm" : undefined,
       });
       setResult(payload);
       setHistory(
@@ -87,10 +112,16 @@ export default function HomePage() {
   const handleExtract = async () => {
     setBusy("extracting");
     try {
-      await extractNews();
-      toast.success("关键事实已抽出，可以生成故事");
+      const { facts: extracted } = await extractNews();
+      if (extracted.grounding.coverage < 0.7) {
+        toast.warning(
+          `事实已抽出，但证据定位率只有 ${Math.round(extracted.grounding.coverage * 100)}%，请核对标黄条目`,
+        );
+      } else {
+        toast.success("关键事实已抽出，可以核对后生成故事");
+      }
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : "抽取失败");
+      toastError(error, "抽取失败");
     } finally {
       setBusy("idle");
     }
@@ -103,10 +134,16 @@ export default function HomePage() {
     }
     setBusy("generating");
     try {
-      await generateStory(facts, article);
-      toast.success("故事已生成");
+      const payload = await generateStory(facts, article);
+      if (payload.fact_check.level === "fail") {
+        toast.warning(`故事已生成，但一致性核查未通过（${payload.fact_check.score} 分）`, {
+          description: "可在「保真核查」里查看缺失的数字或事件，建议提高保真度后重试。",
+        });
+      } else {
+        toast.success(`故事已生成 · 核查 ${payload.fact_check.score} 分`);
+      }
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : "生成失败");
+      toastError(error, "生成失败");
     } finally {
       setBusy("idle");
     }
@@ -120,7 +157,7 @@ export default function HomePage() {
       await generateStory(extracted.facts, extracted.article);
       toast.success("已完成事实抽取并生成故事");
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : "转换失败");
+      toastError(error, "转换失败");
     } finally {
       setBusy("idle");
     }
@@ -128,7 +165,9 @@ export default function HomePage() {
 
   const statusLabel = status?.llm.label ?? "正在检测模型…";
   const modelReady =
-    status?.llm.active === "openai" || (status?.llm.active === "local" && status.localModel.exists);
+    status?.llm.active === "openai" ||
+    status?.llm.active === "llama_server" ||
+    (status?.llm.active === "local" && status.localModel.exists);
   const statusVariant = modelReady ? "default" : "outline";
 
   return (
@@ -142,7 +181,7 @@ export default function HomePage() {
             <p className="text-xs font-medium uppercase tracking-[0.22em] text-gold">News2Fable</p>
             <h1 className="font-serif text-3xl text-ink sm:text-4xl">把新闻变成孩子也能听懂的故事</h1>
             <p className="mt-2 max-w-2xl text-sm leading-6 text-ink-muted">
-              先抽取可核验事实，再按保真度写成童话、寓言或幽默日报。默认走本地 GGUF，没有模型时也可改用 OpenAI 兼容接口。
+              先抽出带原文证据的结构化事实，再按保真度写故事，最后做一次事实一致性核查。数字、因果、角色映射都可逐项核对。
             </p>
           </div>
         </div>
@@ -162,7 +201,13 @@ export default function HomePage() {
           onGenerate={handleGenerate}
           onConvertAll={handleConvertAll}
         />
-        <ResultView busy={busy} article={article} facts={facts} result={result} />
+        <ResultView
+          busy={busy}
+          article={article}
+          facts={facts}
+          extraction={extraction}
+          result={result}
+        />
       </div>
 
       <div className="mt-6">
@@ -171,6 +216,7 @@ export default function HomePage() {
           onRestore={(item) => {
             setResult(item.result);
             setFacts(item.result.extracted_facts);
+            setExtraction(null);
             setInput((current) => ({
               ...current,
               title: item.title,
@@ -188,7 +234,7 @@ export default function HomePage() {
       </div>
 
       <footer className="mt-10 border-t border-border/80 pt-5 text-xs leading-6 text-ink-muted">
-        保真度只约束模型写作，不保证零幻觉。高保真适合讲解时事，低保真适合幽默包装。生成内容不能替代原始新闻，请以可信信源为准。
+        保真度只约束模型写作，不保证零幻觉。高保真适合讲解时事，低保真适合幽默包装。核查分数是机械比对结果，仍需人工判断。生成内容不能替代原始新闻，请以可信信源为准。
       </footer>
     </div>
   );

@@ -1,6 +1,6 @@
-import { checkConsistency, withJudge } from "@/lib/consistency";
+import { checkConsistency, collectRepairIssues, withJudge } from "@/lib/consistency";
 import { buildFidelityPolicy, policySnapshot, type FidelityPolicy } from "@/lib/fidelity";
-import { normalizeForMatch } from "@/lib/grounding";
+import { normalizeForMatch, pickVerifiedFacts } from "@/lib/grounding";
 import { completeJson, completeText } from "@/lib/llm";
 import {
   buildFactCheckJudgeSystemPrompt,
@@ -105,13 +105,13 @@ function assembleStory(structure: StoryStructure): string {
     .join("\n\n");
 }
 
-function issueList(report: FactCheckReport): string[] {
-  return report.checks
-    .filter((check) => check.status !== "pass")
-    .map((check) => {
-      const missing = check.missing.length ? `：${check.missing.slice(0, 5).join("、")}` : "";
-      return `${check.label}——${check.detail}${missing}`;
-    });
+/** 事实骨架类检查，用来判断「新版是不是真的变好了」。 */
+function hardFailCount(report: FactCheckReport): number {
+  return report.checks.filter(
+    (check) =>
+      (check.id === "numbers" || check.id === "entities" || check.id === "events") &&
+      check.status === "fail",
+  ).length;
 }
 
 /**
@@ -171,6 +171,12 @@ export async function generateFable(request: GenerateRequest): Promise<FableOutp
   const warnings: string[] = [];
   const title = request.title?.trim() || request.article?.title;
 
+  // 只把通过原文逐字定位的事实交给模型：定位失败的条目连"可信输入"都算不上，
+  // 让它参与生成只会把幻觉放大。extracted_facts 原样返回，界面仍能标黄核对。
+  const trusted = pickVerifiedFacts(facts);
+  const usableFacts = trusted.facts;
+  warnings.push(...trusted.notes);
+
   const structureResult = await completeJson<StoryStructure>({
     schemaName: "StoryStructure",
     schema: StoryStructureSchema,
@@ -182,19 +188,19 @@ export async function generateFable(request: GenerateRequest): Promise<FableOutp
     }),
     userPrompt: buildStoryStructureUserPrompt({
       title,
-      facts,
+      facts: usableFacts,
       policy,
       mode: request.mode,
     }),
     temperature: policy.temperature,
-    validate: (structure) => validateStructure(structure, facts, policy),
+    validate: (structure) => validateStructure(structure, usableFacts, policy),
   });
 
   const structure = structureResult.data;
 
   const story = await writeFullStory({
     structure,
-    facts,
+    facts: usableFacts,
     policy,
     mode: request.mode,
     ageHint: request.age_hint,
@@ -206,8 +212,14 @@ export async function generateFable(request: GenerateRequest): Promise<FableOutp
   let storyAttempts = story.attempts;
   let regenerated = false;
 
-  // 核查不通过 → 带着具体问题重写一次，而不是直接把低分结果交给用户
-  if (report.level === "fail" && !story.degraded) {
+  // 核查不通过 → 带着「具体哪条事实没过」重写一次，而不是直接把低分结果交给用户。
+  // 触发条件：总分不通过、任一项检查 fail（会被加权平均稀释）、或高保真下的 warn。
+  const hasFailedCheck = report.checks.some((check) => check.status === "fail");
+  const needsRepair =
+    !story.degraded &&
+    (report.level === "fail" || hasFailedCheck || (policy.band === "high" && report.level === "warn"));
+
+  if (needsRepair) {
     try {
       const repaired = await completeText({
         systemPrompt: buildFullStorySystemPrompt({
@@ -217,8 +229,9 @@ export async function generateFable(request: GenerateRequest): Promise<FableOutp
         }),
         userPrompt: buildFullStoryRepairPrompt({
           story: fullStory,
-          issues: issueList(report),
+          feedback: collectRepairIssues({ report, facts, policy }),
           policy,
+          mode: request.mode,
         }),
         temperature: Math.max(0.2, policy.temperature - 0.05),
         minChars: 280,
@@ -234,12 +247,20 @@ export async function generateFable(request: GenerateRequest): Promise<FableOutp
           policy,
           mode: request.mode,
         });
-        // 只在真的变好时替换，避免越改越差
-        if (candidateReport.score >= report.score) {
+        // 只在真的变好时替换：先比总分，再比事实骨架的失败项数量，避免「分数一样但事实更差」
+        const improved =
+          candidateReport.score > report.score ||
+          (candidateReport.score === report.score &&
+            hardFailCount(candidateReport) < hardFailCount(report));
+        if (improved) {
           fullStory = candidate;
           report = candidateReport;
           regenerated = true;
           storyAttempts += repaired.attempts;
+        } else {
+          warnings.push(
+            `已按核查结果重写一次，但新版本没有更好（${candidateReport.score} 分，原 ${report.score} 分），保留原版本。`,
+          );
         }
       }
     } catch (error) {

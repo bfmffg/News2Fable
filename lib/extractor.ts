@@ -1,7 +1,7 @@
 import { JSDOM } from "jsdom";
 import { Readability } from "@mozilla/readability";
 import { appConfig } from "@/lib/config";
-import { verifyDraft } from "@/lib/grounding";
+import { numberForms, normalizeForMatch, verifyDraft } from "@/lib/grounding";
 import { completeJson } from "@/lib/llm";
 import {
   buildFactExtractionRetryPrompt,
@@ -77,9 +77,53 @@ function inferTitle(content: string): string {
   return firstLine ? firstLine.slice(0, 32) : "未命名新闻";
 }
 
+/* ------------------------------------------------------------------ *
+ * 抽取草稿的业务校验
+ * ------------------------------------------------------------------ */
+
+const PLACEHOLDER_EVIDENCE = /(……|\.\.\.|原文未|未提及|无明确|不详|此处省略|（略）|\(略\))/;
+/** evidence 归一化后的合理长度区间（字符数）。太短无法核对，太长多半是整段抄录。 */
+const EVIDENCE_MIN = 8;
+const EVIDENCE_MAX = 120;
+
+type EvidenceItem = {
+  label: string;
+  evidence: string;
+  /** 数字类事实需要额外确认 evidence 里出现了这个数字 */
+  numberValue?: string;
+  numberUnit?: string;
+};
+
+function collectEvidence(draft: FactDraft): EvidenceItem[] {
+  return [
+    ...draft.entities.map((item) => ({ label: `实体「${item.name}」`, evidence: item.evidence })),
+    ...draft.timeline.map((item) => ({
+      label: `时间线「${item.event.slice(0, 20)}」`,
+      evidence: item.evidence,
+    })),
+    ...draft.numbers.map((item) => ({
+      label: `数字「${item.value}${item.unit}」`,
+      evidence: item.evidence,
+      numberValue: item.value,
+      numberUnit: item.unit,
+    })),
+    ...draft.causal_links.map((item) => ({
+      label: `因果「${item.cause.slice(0, 16)}」`,
+      evidence: item.evidence,
+    })),
+    ...draft.disputes.map((item) => ({
+      label: `争议「${item.topic.slice(0, 16)}」`,
+      evidence: item.evidence,
+    })),
+  ];
+}
+
 /**
- * 难点 1：抽取阶段的业务校验。
- * JSON 合法不等于抽取合格，这里补三条硬要求，不满足就带着问题让模型重出。
+ * 难点 1：抽取阶段的业务校验（结构化输出合格 ≠ 抽取合格）。
+ *
+ * 这一层只做「不依赖原文就能判断」的硬约束，目的是在 verifyDraft 之前就挡掉
+ * 明显的糊弄式输出（空证据、占位符、把整段话抄成一条证据、数字和证据对不上）。
+ * 依赖原文的逐字定位交给 verifyDraft —— 那里有全文，可以给出「原文其实这么写」。
  */
 function validateDraft(draft: FactDraft): string[] {
   const issues: string[] = [];
@@ -91,20 +135,82 @@ function validateDraft(draft: FactDraft): string[] {
     issues.push("core_event 太短，请用 2-3 句客观陈述核心事件。");
   }
 
-  const evidenceBearing = [
-    ...draft.entities.map((item) => ({ label: `实体「${item.name}」`, evidence: item.evidence })),
-    ...draft.timeline.map((item) => ({ label: `时间线「${item.event.slice(0, 20)}」`, evidence: item.evidence })),
-    ...draft.numbers.map((item) => ({ label: `数字「${item.value}${item.unit}」`, evidence: item.evidence })),
-    ...draft.causal_links.map((item) => ({ label: `因果「${item.cause.slice(0, 16)}」`, evidence: item.evidence })),
-  ];
-  const missing = evidenceBearing.filter((item) => !item.evidence.trim());
+  const items = collectEvidence(draft);
+  const missing = items.filter((item) => !item.evidence.trim());
   // 允许个别条目缺证据（后续会被标为 unverified），但超过一半说明模型在凭印象写
-  if (evidenceBearing.length > 0 && missing.length * 2 > evidenceBearing.length) {
+  if (items.length > 0 && missing.length * 2 > items.length) {
     issues.push(
       `超过一半的条目缺少 evidence（必须是原文逐字片段）：${missing
         .slice(0, 8)
         .map((item) => item.label)
         .join("、")}`,
+    );
+  }
+
+  const placeholders = items.filter(
+    (item) => item.evidence.trim() && PLACEHOLDER_EVIDENCE.test(item.evidence),
+  );
+  if (placeholders.length > 0) {
+    issues.push(
+      `evidence 里出现了省略号/占位符，这不是原文片段：${placeholders
+        .slice(0, 6)
+        .map((item) => item.label)
+        .join("、")}。请复制完整连续的一句原文。`,
+    );
+  }
+
+  const tooShort = items.filter((item) => {
+    const length = normalizeForMatch(item.evidence).length;
+    return item.evidence.trim().length > 0 && length < EVIDENCE_MIN;
+  });
+  if (tooShort.length * 3 > Math.max(1, items.length)) {
+    issues.push(
+      `太多 evidence 短于 ${EVIDENCE_MIN} 个字，无法核对：${tooShort
+        .slice(0, 6)
+        .map((item) => item.label)
+        .join("、")}。请给出完整的原文句子片段。`,
+    );
+  }
+
+  const tooLong = items.filter(
+    (item) => normalizeForMatch(item.evidence).length > EVIDENCE_MAX,
+  );
+  if (tooLong.length > 0) {
+    issues.push(
+      `evidence 过长（超过 ${EVIDENCE_MAX} 字），请只截取能支撑该事实的那一句：${tooLong
+        .slice(0, 4)
+        .map((item) => item.label)
+        .join("、")}`,
+    );
+  }
+
+  // 数字与证据必须自洽：证据里都没有这个数字，说明数字是从别处搬来的
+  const numberMismatch = items.filter((item) => {
+    if (!item.numberValue) return false;
+    const forms = numberForms(item.numberValue, item.numberUnit ?? "");
+    const evidenceNorm = normalizeForMatch(item.evidence);
+    return forms.length > 0 && !forms.some((form) => form && evidenceNorm.includes(form));
+  });
+  if (numberMismatch.length > 0) {
+    issues.push(
+      `以下数字的 evidence 里找不到这个数字本身，请换成包含该数字的原文片段，或删掉这条数字：${numberMismatch
+        .slice(0, 6)
+        .map((item) => item.label)
+        .join("、")}`,
+    );
+  }
+
+  // 同一条证据被复用到很多事实 → 模型在用一句话兜所有条目
+  const reuse = new Map<string, number>();
+  for (const item of items) {
+    const key = normalizeForMatch(item.evidence);
+    if (!key) continue;
+    reuse.set(key, (reuse.get(key) ?? 0) + 1);
+  }
+  const overused = [...reuse.entries()].filter(([, count]) => count >= 4);
+  if (overused.length > 0) {
+    issues.push(
+      "有同一条 evidence 被复用在 4 条以上事实上，说明没有为每条事实单独定位原文。请为每条事实分别引用对应的原文片段。",
     );
   }
 
@@ -117,7 +223,7 @@ export type ExtractionResult = {
 };
 
 /**
- * 难点 1 的完整实现：抽取 → 服务端回原文定位 → 定位率不够就带着"错在哪"重抽。
+ * 难点 1 的完整实现：抽取 → 服务端回原文做逐字定位 → 定位率不够就带着「错在哪 + 原文怎么写的」重抽。
  *
  * 注意这里不做任何故事化，输出只有事实。
  */
@@ -126,7 +232,8 @@ export async function extractFacts(article: Article): Promise<ExtractionResult> 
   const maxRounds = appConfig.extract.maxRounds;
   const warnings: string[] = [];
 
-  let facts: ExtractedFacts | null = null;
+  /** 保留「定位率最高」的一轮，而不是最后一轮：重抽有可能越抽越差 */
+  let best: { facts: ExtractedFacts; unverified: string[]; coverage: number } | null = null;
   let attemptsTotal = 0;
   let rounds = 0;
   let provider = "";
@@ -162,21 +269,42 @@ export async function extractFacts(article: Article): Promise<ExtractionResult> 
     previousRaw = result.raw.slice(0, 2500);
 
     const verified = verifyDraft(result.data, article.content);
-    facts = verified.facts;
+    const coverage = verified.facts.grounding.coverage;
     lastUnverified = verified.unverifiedEvidence;
 
-    if (facts.grounding.coverage >= appConfig.extract.acceptCoverage) break;
+    const better =
+      !best ||
+      coverage > best.coverage ||
+      (coverage === best.coverage && lastUnverified.length < best.unverified.length);
+    if (better) {
+      best = { facts: verified.facts, unverified: lastUnverified, coverage };
+    }
+
+    if (coverage >= appConfig.extract.acceptCoverage) break;
     if (round < maxRounds) {
       warnings.push(
-        `第 ${round} 轮证据定位率 ${Math.round(facts.grounding.coverage * 100)}%，低于 ${Math.round(
+        `第 ${round} 轮证据定位率 ${Math.round(coverage * 100)}%，低于 ${Math.round(
           appConfig.extract.acceptCoverage * 100,
         )}%，已带着未命中清单重抽。`,
       );
     }
   }
 
-  if (!facts) {
+  if (!best) {
     throw new Error("事实抽取没有产出结果");
+  }
+
+  const facts = best.facts;
+  const accept = appConfig.extract.acceptCoverage;
+  if (facts.grounding.total === 0) {
+    warnings.push("抽取结果里没有任何可回原文核对的事实，建议换一段新闻正文重试。");
+  } else if (best.coverage < accept) {
+    const unverifiedCount = facts.grounding.total - facts.grounding.verified;
+    warnings.push(
+      `多轮抽取后证据定位率仍只有 ${Math.round(best.coverage * 100)}%（目标 ${Math.round(
+        accept * 100,
+      )}%）。已保留定位率最高的一轮；${unverifiedCount} 条未定位事实会标黄，并在生成阶段被排除。`,
+    );
   }
 
   const finalFacts = ExtractedFactsSchema.parse(facts);

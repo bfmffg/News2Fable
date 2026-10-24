@@ -5,7 +5,7 @@
   "description": "把新闻转成事实可控的童话 / 寓言 / 幽默日报。优先本地 GGUF（node-llama-cpp）。",
   "license": "MIT",
   "engines": {
-    "node": ">=24.9.0"
+    "node": ">=24.22.1"
   },
   "scripts": {
     "dev": "next dev --turbopack",

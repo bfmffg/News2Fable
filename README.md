@@ -61,7 +61,7 @@
 
 ## 环境要求
 
-- **Node.js 24.9+**（本仓库按 24.9 开发，见 `.nvmrc` 与 `package.json` 的 `engines`）
+- **Node.js 24.22.1+**（见 `.nvmrc` 与 `package.json` 的 `engines`）。下限由安全版本决定：24.22.1 修复了 2026-10-21 安全发布中的 Brotli 解码器越界写（CVE-2026-111497，可导致 RCE）等 HIGH 级漏洞，低于该版本不要再用于生产。
 - npm 10+
 - 可选：本机已编译/预编译的 `node-llama-cpp` 二进制，以及一份 Instruct 版 GGUF
 
@@ -69,7 +69,7 @@
 
 ```bash
 node -v
-# 期望：v24.9.x
+# 期望：v24.22.1 或更高
 ```
 
 ## 安装依赖

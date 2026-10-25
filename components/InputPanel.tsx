@@ -152,7 +152,7 @@ export function InputPanel({
                 />
               </div>
               <p className="text-[11px] leading-5 text-muted-foreground">
-                服务端用 Readability 抽取正文。遇到付费墙或反爬时，请改用粘贴文本。
+                服务端用 Readability 抽取正文。境外站点常被 DNS 拦截或要求代理，抓不到时请直接把正文粘贴到「粘贴文本」。
               </p>
             </TabsContent>
           </Tabs>

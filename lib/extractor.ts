@@ -35,18 +35,33 @@ export async function extractArticleFromUrl(url: string): Promise<Article> {
     throw new Error("只接受 http/https 链接");
   }
 
-  const response = await fetch(url, {
-    headers: {
-      "User-Agent": BROWSER_UA,
-      Accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
-      "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-    },
-    redirect: "follow",
-    signal: AbortSignal.timeout(appConfig.extract.timeoutMs),
-  });
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      headers: {
+        "User-Agent": BROWSER_UA,
+        Accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+      },
+      redirect: "follow",
+      signal: AbortSignal.timeout(appConfig.extract.timeoutMs),
+    });
+  } catch (error) {
+    // 网络层失败（DNS 被污染 / 连接超时 / 被重置）在墙内外网站都很常见，
+    // 必须把「为什么抓不到」说清楚，并指一条能走通的路，而不是丢一个 fetch failed。
+    const timedOut =
+      error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError");
+    throw new Error(
+      timedOut
+        ? `连接该网站超时（${Math.round(appConfig.extract.timeoutMs / 1000)} 秒内没有响应）。如果当前网络无法直接访问该站点，请把正文粘贴到「粘贴文本」页签。`
+        : "无法连接到该网站（DNS 解析失败或连接被拦截，常见于需要代理的境外站点）。请直接把正文粘贴到「粘贴文本」页签。",
+    );
+  }
 
   if (!response.ok) {
-    throw new Error(`抓取新闻失败（HTTP ${response.status}）。请改用粘贴正文。`);
+    throw new Error(
+      `抓取新闻失败（HTTP ${response.status}）。该站点可能拒绝了非浏览器访问，请改用粘贴正文。`,
+    );
   }
 
   const html = await response.text();

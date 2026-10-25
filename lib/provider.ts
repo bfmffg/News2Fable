@@ -172,7 +172,7 @@ function createLocalProvider(): LlmProvider {
       if (!localModelExists()) {
         throw new LlmError("PROVIDER_LOCAL_MISSING", "找不到本地 GGUF 模型文件", {
           detail: appConfig.llama.modelPath,
-          hint: "把 GGUF 放进 models/，或改 LLM_PROVIDER=llama_server / openai。",
+          hint: "把 GGUF 放进项目的 models/ 目录，或把 LLAMA_MODEL_PATH 写成完整路径（分片模型要指向第一片 xxx-00001-of-0000N.gguf）；也可以改用 LLM_PROVIDER=llama_server / openai。",
         });
       }
       const text = await completeWithLlama({

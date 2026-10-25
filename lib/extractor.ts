@@ -234,26 +234,20 @@ function validateDraft(draft: FactDraft, spanIds?: Set<string>): string[] {
     );
   }
 
-  // span 先行：编号必须是真实存在的片段，否则说明模型在编
+  // span 先行：编号只作为定位提示，**不作为校验门槛**。
+  // 小模型（3B 及以下）经常把原文整句填进 span，如果因此判失败就会整条链路 422。
+  // 这里只拦「看起来像编号但编号不存在」的情况（说明它在猜），其余交给 verifyDraft 的逐字对齐。
   if (spanIds && spanIds.size > 0) {
-    const invalid = items.filter(
-      (item) => item.span.trim() && !spanIds.has(item.span.trim().toUpperCase()),
+    const looksLikeId = (value: string) => /^s?\d+$/i.test(value.trim());
+    const wrongIds = items.filter(
+      (item) => looksLikeId(item.span) && !spanIds.has(item.span.trim().toUpperCase()),
     );
-    if (invalid.length > 0) {
+    if (wrongIds.length > 0) {
       issues.push(
-        `以下事实的 span 编号在原文片段表里不存在：${invalid
+        `以下 span 编号不存在：${wrongIds
           .slice(0, 6)
           .map((item) => `${item.label}（span=${item.span}）`)
-          .join("、")}。请只使用原文里给出的 [S1]…[Sn] 编号。`,
-      );
-    }
-    const emptySpan = items.filter((item) => !item.span.trim());
-    if (emptySpan.length * 2 > items.length) {
-      issues.push(
-        `超过一半的事实没有填 span：${emptySpan
-          .slice(0, 6)
-          .map((item) => item.label)
-          .join("、")}。本模式要求先选编号片段（如 "S12"）再从片段里复制 evidence。`,
+          .join("、")}。请只用原文里给出的 [S1]…[Sn] 编号，或留 ""。`,
       );
     }
   }
@@ -358,7 +352,8 @@ export async function extractFacts(article: Article): Promise<ExtractionResult> 
     lastUnverified = verified.unverifiedEvidence;
 
     const spanItems = collectEvidence(result.data);
-    const spanFilled = spanItems.filter((item) => item.span.trim()).length;
+    // 只统计「真的填了有效编号」的条目：小模型常把原文塞进 span，不能算作遵守了 span 先行
+    const spanFilled = spanItems.filter((item) => spanIds.has(item.span.trim().toUpperCase())).length;
 
     const better =
       !best ||

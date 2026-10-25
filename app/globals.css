@@ -4,6 +4,14 @@
 
 @layer base {
   :root {
+    /* 系统字体栈：不依赖 Google Fonts，离线/国内网络也能秒开首屏 */
+    --font-sans:
+      "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Hiragino Sans GB",
+      "Source Han Sans SC", "Noto Sans CJK SC", "WenQuanYi Micro Hei", system-ui, sans-serif;
+    --font-serif:
+      "Source Han Serif SC", "Noto Serif CJK SC", "Songti SC", "STZhongsong", SimSun,
+      Georgia, "Times New Roman", serif;
+
     --background: 40 40% 95%;
     --foreground: 140 14% 16%;
     --card: 40 45% 98%;

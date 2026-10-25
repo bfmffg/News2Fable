@@ -1,21 +1,15 @@
 import type { Metadata } from "next";
-import { Noto_Sans_SC, Noto_Serif_SC } from "next/font/google";
 import { Providers } from "@/components/Providers";
 import "./globals.css";
 
-const sans = Noto_Sans_SC({
-  subsets: ["latin"],
-  weight: ["400", "500", "700"],
-  variable: "--font-sans",
-  display: "swap",
-});
-
-const serif = Noto_Serif_SC({
-  subsets: ["latin"],
-  weight: ["600", "700"],
-  variable: "--font-serif",
-  display: "swap",
-});
+/**
+ * 字体说明：这里刻意不用 next/font/google。
+ * 之前用 Noto_Sans_SC / Noto_Serif_SC，会在「首次编译首页」时去 fonts.gstatic.com
+ * 下载中文字体包；国内网络下这一步会长时间挂住，表现为 next dev 一直停在
+ * "Compiling / ..."、浏览器白屏（但 /api/* 正常，因为 API 路由不经过 layout）。
+ * 现在改成系统字体栈（见 globals.css 的 --font-sans / --font-serif），零网络依赖。
+ * 如果以后想换回思源字体，请用 next/font/local 把字体文件放进项目再引用。
+ */
 
 export const metadata: Metadata = {
   title: "News2Fable · 新闻变成童话",
@@ -25,7 +19,7 @@ export const metadata: Metadata = {
 export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
   return (
     <html lang="zh-CN">
-      <body className={`${sans.variable} ${serif.variable} font-sans`}>
+      <body className="font-sans">
         <Providers>{children}</Providers>
       </body>
     </html>

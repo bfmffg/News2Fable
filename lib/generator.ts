@@ -186,11 +186,11 @@ async function writeFullStory(input: {
   const local = isLocalInference();
   /**
    * 长度门槛：云端按策略要求（340/420/380 字）。
-   * 本地模型容易只写一段就收尾，门槛降到 280 字并允许重试一次 —— 一次重写约 45 秒，
-   * 换来的是「读起来像故事」而不是「一段摘要」，这个交换值得。
+   * 本地小模型容易只写一段就收尾，但 400 字以下读起来不像故事，
+   * 所以门槛定在 400 并允许重试一次 —— 一次重写约 45 秒，换来的是完整的起承转合。
    */
   const minChars = local
-    ? 280
+    ? 400
     : input.policy.band === "high"
       ? 340
       : input.policy.band === "medium"
@@ -358,7 +358,14 @@ export async function generateFable(request: GenerateRequest): Promise<FableOutp
   );
 
   let fullStory = story.text;
-  let report = checkConsistency({ facts, structure, fullStory, policy, mode: request.mode });
+  let report = checkConsistency({
+    facts,
+    structure,
+    fullStory,
+    policy,
+    mode: request.mode,
+    articleText: request.article ? `${request.article.title}\n${request.article.content}` : undefined,
+  });
   let storyAttempts = story.attempts;
   let regenerated = false;
 
@@ -414,6 +421,7 @@ export async function generateFable(request: GenerateRequest): Promise<FableOutp
         fullStory: candidate,
         policy,
         mode: request.mode,
+        articleText: request.article ? `${request.article.title}\n${request.article.content}` : undefined,
       });
       // 只在真的变好时替换：先比总分，再比事实骨架的失败项数量，避免「分数一样但事实更差」
       const improved =

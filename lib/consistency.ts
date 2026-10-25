@@ -131,6 +131,8 @@ const WEIGHTS: Record<string, number> = {
   tone: 1,
   structure: 1,
   phrases: 2,
+  // 反向检查：故事里冒出原文根本没有的数字（改错单位/凭空编造）
+  invented: 2,
   grounding: 2,
 };
 
@@ -145,6 +147,55 @@ function statusFromRatio(ratio: number, threshold: number): CheckStatus {
   if (ratio >= threshold) return "pass";
   if (ratio >= threshold * 0.6) return "warn";
   return "fail";
+}
+
+/**
+ * 抽出「数字 + 单位」组合，用于反向发现编造/改错的数字。
+ * 只认阿拉伯数字（中文数字写法千变万化，误报太多），单位取紧跟在后面那一个。
+ * 例：「8 万亿元」→ 8万亿；「16.4%」→ 16.4%；「20 个」→ 20个；「8 万万元」→ 8万。
+ */
+const NUMBER_WITH_UNIT = /(\d+(?:\.\d+)?)(%|万亿|亿元|万人|万个|亿|万|千|个|年|月|日|天|小时|分钟|次|名|位|家|条|元)?/g;
+
+function numberWithUnitTokens(text: string): Set<string> {
+  const tokens = new Set<string>();
+  for (const match of text.matchAll(NUMBER_WITH_UNIT)) {
+    tokens.add(`${match[1]}${match[2] ?? ""}`);
+  }
+  return tokens;
+}
+
+export type InventedNumber = {
+  /** 故事里的写法，如「8万」 */
+  token: string;
+  /** 原文里有没有同一个数字（只是单位不同），用来区分「单位改错」和「凭空编造」 */
+  valueExists: boolean;
+};
+
+/**
+ * 故事里出现了、但原文根本没有的「数字 + 单位」。
+ *
+ * 关键点是**不能拿裸数字兜底**：原文「8 万亿元」被写成「8 万万元」时，
+ * 数字核心 8 两边都有，光比数字会判成「没问题」，可量级差了一万倍。
+ * 所以单位必须一起比；只有「故事写 20、原文写 20 个」这类纯写法差异才允许裸数字通过。
+ */
+function findInventedNumbers(story: string, articleText: string): InventedNumber[] {
+  const source = numberWithUnitTokens(normalizeForMatch(articleText));
+  const sourceValues = new Set([...source].map((token) => token.replace(/[^\d.]/g, "")));
+  const invented: InventedNumber[] = [];
+  const seen = new Set<string>();
+
+  for (const match of normalizeForMatch(story).matchAll(NUMBER_WITH_UNIT)) {
+    const token = `${match[1]}${match[2] ?? ""}`;
+    if (seen.has(token)) continue;
+    seen.add(token);
+    if (source.has(token)) continue;
+    const value = match[1];
+    const valueExists = sourceValues.has(value);
+    // 数字在原文有、只是单位写法不同（20 vs 20个）→ 放行；单位对不上 → 报出来
+    if (valueExists && !match[2]) continue;
+    invented.push({ token, valueExists });
+  }
+  return invented;
 }
 
 function ratioScore(status: CheckStatus): number {
@@ -375,6 +426,8 @@ export function checkConsistency(input: {
   fullStory: string;
   policy: FidelityPolicy;
   mode: GenerationMode;
+  /** 原文（标题 + 正文）。不给就退回到 facts 里的证据拼一份，检查会变严但不会失效 */
+  articleText?: string;
 }): FactCheckReport {
   const { facts, structure, policy, mode } = input;
   const fullStory = input.fullStory.trim();
@@ -449,6 +502,42 @@ export function checkConsistency(input: {
     ratio: numberRatio,
     missing: numberMissing,
   });
+
+  /* 1b. 反向检查：故事里出现了原文根本没有的「数字 + 单位」。
+   * 「数字必须出现」管不住「单位被改错」——原文「8 万亿元」被写成「8 万万元」，
+   * 数字核心 8 明明在，但量级差了一万倍。这里按 数字+单位 成对比较，
+   * 只要故事里的组合在原文里找不到，就说明模型改错或编造了。 */
+  const referenceText =
+    input.articleText?.trim() ||
+    [facts.core_event, ...facts.entities.map((e) => e.evidence), ...facts.numbers.map((n) => n.evidence)].join("\n");
+  const invented = findInventedNumbers(fullStory, referenceText);
+  checks.push({
+    id: "invented",
+    label: "数字无编造",
+    status: invented.length === 0 ? "pass" : policy.numberPolicy === "verbatim" ? "fail" : "warn",
+    detail:
+      invented.length === 0
+        ? "故事里的数字都能在原文找到对应"
+        : `故事里有 ${invented.length} 个数字在原文中找不到：${invented
+            .slice(0, 4)
+            .map((item) => item.token)
+            .join("、")}`,
+    ratio: invented.length === 0 ? 1 : Math.max(0, 1 - invented.length * 0.34),
+    missing: invented.map((item) => item.token),
+  });
+  for (const item of invented.slice(0, 4)) {
+    const near = closestSentence(sentences, normalizeForMatch(item.token));
+    issues.push({
+      check: "invented",
+      kind: "invented",
+      severity: policy.numberPolicy === "verbatim" ? "fail" : "warn",
+      fact: item.valueExists
+        ? `原文有数字 ${item.token.replace(/[^\d.]/g, "")}，但没有「${item.token}」这个单位组合（量级可能被改错）`
+        : `原文中不存在「${item.token}」这个数字`,
+      story: near.text ? `第 ${near.paragraph} 段「${quote(near.text)}」` : "",
+      hint: "删掉这个数字，或改成原文里真实出现的数字（数字和单位都要和原文一致）。",
+    });
+  }
 
   /* 2. 实体出场：要么真名出现，要么映射出的角色名在正文里真的演了戏 */
   const trustedEntities = facts.entities.filter((item) => item.verified);

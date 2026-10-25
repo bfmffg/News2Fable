@@ -1,3 +1,6 @@
+import dns from "node:dns";
+import http from "node:http";
+import https from "node:https";
 import { JSDOM } from "jsdom";
 import { Readability } from "@mozilla/readability";
 import { appConfig } from "@/lib/config";
@@ -30,21 +33,135 @@ import { isHttpUrl, truncateText } from "@/lib/utils";
 const BROWSER_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36";
 
+/* ------------------------------------------------------------------ *
+ * DNS over HTTPS 回退
+ *
+ * 为什么需要：Chrome 默认开启 Secure DNS（DoH），能拿到真实 IP；
+ * 服务端的 Node fetch 走系统 DNS，在国内常被污染（域名被解析到无关 IP）或直接
+ * NXDOMAIN，于是出现「浏览器明明能打开，程序却抓不到」。
+ * 这里只在系统 DNS 失败时回落到 DoH，正常站点的速度不受影响。
+ * ------------------------------------------------------------------ */
+
+const DOH_ENDPOINTS = ["https://dns.alidns.com/resolve", "https://doh.pub/dns-query"];
+const dohCache = new Map<string, string[]>();
+
+async function resolveViaDoH(hostname: string): Promise<string[]> {
+  const cached = dohCache.get(hostname);
+  if (cached) return cached;
+  for (const endpoint of DOH_ENDPOINTS) {
+    try {
+      const response = await fetch(`${endpoint}?name=${encodeURIComponent(hostname)}&type=A`, {
+        headers: { accept: "application/dns-json" },
+        signal: AbortSignal.timeout(4000),
+      });
+      const payload = (await response.json()) as { Answer?: Array<{ type: number; data: string }> };
+      const ips = (payload.Answer ?? []).filter((item) => item.type === 1).map((item) => item.data);
+      if (ips.length > 0) {
+        dohCache.set(hostname, ips);
+        return ips;
+      }
+    } catch {
+      // 换下一个 DoH 服务
+    }
+  }
+  return [];
+}
+
+/** 系统 DNS 优先，失败（ENOTFOUND / 被污染）时回落到 DoH。 */
+function lookupWithDoH(
+  hostname: string,
+  options: dns.LookupOptions,
+  callback: (err: NodeJS.ErrnoException | null, address?: string, family?: number) => void,
+): void {
+  // 固定按「单个 IPv4」返回：Node 20+ 默认 autoSelectFamily 会用 all:true 回调数组，
+  // 不关掉的话自定义 lookup 会拿到/传错参数格式。
+  dns.lookup(hostname, { ...options, all: false, family: 4 }, (error, address, family) => {
+    if (!error && typeof address === "string" && address.length > 0) {
+      callback(null, address, family);
+      return;
+    }
+    void resolveViaDoH(hostname).then((ips) => {
+      if (ips.length > 0) {
+        console.log(`[news2fable] 系统 DNS 解析 ${hostname} 失败，已改用 DoH → ${ips[0]}`);
+        callback(null, ips[0], 4);
+      } else {
+        callback(error ?? new Error(`DNS 解析失败：${hostname}`));
+      }
+    });
+  });
+}
+
+const dohAgents = {
+  https: new https.Agent({ lookup: lookupWithDoH as never, keepAlive: false }),
+  http: new http.Agent({ lookup: lookupWithDoH as never, keepAlive: false }),
+};
+
+type FetchedPage = {
+  status: number;
+  statusText: string;
+  body: string;
+  finalUrl: string;
+  location?: string;
+};
+
+/** 带 DoH 回退的 GET，手动跟随最多 3 次重定向。 */
+async function fetchWithDoH(url: string, headers: Record<string, string>): Promise<FetchedPage> {
+  let current = url;
+  for (let hop = 0; hop <= 3; hop += 1) {
+    const target = new URL(current);
+    const client = target.protocol === "http:" ? http : https;
+    const agent = target.protocol === "http:" ? dohAgents.http : dohAgents.https;
+
+    const page = await new Promise<FetchedPage>((resolve, reject) => {
+      // autoSelectFamily 在 http.RequestOptions 类型里没有声明，但运行时支持；
+      // 关掉它才能让自定义 lookup 走「单个 IPv4」的回调格式。
+      const request = client.request(
+        current,
+        {
+          method: "GET",
+          headers,
+          agent,
+          family: 4,
+          autoSelectFamily: false,
+        } as http.RequestOptions,
+        (response) => {
+        const chunks: Buffer[] = [];
+        response.on("data", (chunk) => chunks.push(chunk as Buffer));
+        response.on("end", () =>
+          resolve({
+            status: response.statusCode ?? 0,
+            statusText: response.statusMessage ?? "",
+            body: Buffer.concat(chunks).toString("utf8"),
+            finalUrl: current,
+            location: response.headers.location,
+          }),
+        );
+      });
+      request.setTimeout(appConfig.extract.timeoutMs, () => request.destroy(new Error("请求超时")));
+      request.on("error", reject);
+      request.end();
+    });
+
+    if ([301, 302, 303, 307, 308].includes(page.status) && page.location) {
+      current = new URL(page.location, current).toString();
+      continue;
+    }
+    return page;
+  }
+  throw new Error("重定向次数过多，无法抓取该页面");
+}
+
 export async function extractArticleFromUrl(url: string): Promise<Article> {
   if (!isHttpUrl(url)) {
     throw new Error("只接受 http/https 链接");
   }
 
-  let response: Response;
+  let response: FetchedPage;
   try {
-    response = await fetch(url, {
-      headers: {
-        "User-Agent": BROWSER_UA,
-        Accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
-        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-      },
-      redirect: "follow",
-      signal: AbortSignal.timeout(appConfig.extract.timeoutMs),
+    response = await fetchWithDoH(url, {
+      "User-Agent": BROWSER_UA,
+      Accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
+      "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
     });
   } catch (error) {
     // 网络层失败（DNS 被污染 / 连接超时 / 被重置）在墙内外网站都很常见，
@@ -58,7 +175,8 @@ export async function extractArticleFromUrl(url: string): Promise<Article> {
       );
     }
     const timedOut =
-      error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError");
+      error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError") ||
+      (error instanceof Error && error.message === "请求超时");
     throw new Error(
       timedOut
         ? `连接该网站超时（${Math.round(appConfig.extract.timeoutMs / 1000)} 秒内没有响应）。如果当前网络无法直接访问该站点，请把正文粘贴到「粘贴文本」页签。`
@@ -66,14 +184,14 @@ export async function extractArticleFromUrl(url: string): Promise<Article> {
     );
   }
 
-  if (!response.ok) {
+  if (response.status >= 400) {
     throw new Error(
       `抓取新闻失败（HTTP ${response.status}）。该站点可能拒绝了非浏览器访问，请改用粘贴正文。`,
     );
   }
 
-  const html = await response.text();
-  const dom = new JSDOM(html, { url });
+  const html = response.body;
+  const dom = new JSDOM(html, { url: response.finalUrl });
   const parsed = new Readability(dom.window.document).parse();
 
   const content = parsed?.textContent?.replace(/\u00a0/g, " ").trim();
@@ -86,7 +204,7 @@ export async function extractArticleFromUrl(url: string): Promise<Article> {
     content: truncateText(content, appConfig.extract.articleMaxChars),
     byline: parsed?.byline ?? undefined,
     excerpt: parsed?.excerpt ?? undefined,
-    sourceUrl: url,
+    sourceUrl: response.finalUrl,
   });
 }
 

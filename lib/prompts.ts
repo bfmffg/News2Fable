@@ -58,6 +58,12 @@ ${spanRules}
 
 字段：headline（一句话标题）；core_event（2-3 句客观陈述）；entities（name/type/role/evidence/span）；timeline（time/event/evidence/span）；numbers（value/unit/meaning/evidence/span）；causal_links（cause/effect/evidence/span）；disputes（topic/positions/evidence/span）；uncertain。
 
+【各字段放什么】（不要放错格子）
+- entities 只放「人 / 机构 / 组织」（馆长、市图书馆、馆方）。数字、百分比、金额、时间、事件都不是实体。
+- 数字（16.4%、8万亿元、20 个）一律放 numbers，放 entities 是错的。
+- 事件（延长开放、新增座位）放 timeline，不要放 entities。
+- 每个字段至少 1 条；如果某类事实文章里确实没有，就放空数组，不要硬凑。
+
 ${JSON_ONLY_RULE}`;
 }
 

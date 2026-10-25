@@ -113,8 +113,9 @@ async function fetchWithDoH(url: string, headers: Record<string, string>): Promi
     const agent = target.protocol === "http:" ? dohAgents.http : dohAgents.https;
 
     const page = await new Promise<FetchedPage>((resolve, reject) => {
-      // autoSelectFamily 在 http.RequestOptions 类型里没有声明，但运行时支持；
-      // 关掉它才能让自定义 lookup 走「单个 IPv4」的回调格式。
+      // 三个选项都是必要的，缺一个就会被某些链路重置连接：
+      //   family/autoSelectFamily：让自定义 lookup 走「单个 IPv4」回调格式；
+      //   ALPNProtocols：不带 ALPN 扩展时，部分 CDN/中间设备会直接 RST（实测 ECONNRESET 42ms）。
       const request = client.request(
         current,
         {
@@ -123,6 +124,7 @@ async function fetchWithDoH(url: string, headers: Record<string, string>): Promi
           agent,
           family: 4,
           autoSelectFamily: false,
+          ALPNProtocols: ["h2", "http/1.1"],
         } as http.RequestOptions,
         (response) => {
         const chunks: Buffer[] = [];
@@ -402,6 +404,24 @@ export type ExtractionResult = {
  */
 const MAX_EXTRACT_ROUNDS = 2;
 
+/**
+ * 抽取彻底失败时的降级产物：只有 headline + core_event，没有任何可核对的事实。
+ * 宁可给一个「能看完流程但质量很低」的结果，也不要 422 让用户什么也看不到。
+ */
+function fallbackFacts(article: Article): ExtractedFacts {
+  const firstParagraph = article.content.split(/\n+/).find((line) => line.trim()) ?? "";
+  return ExtractedFactsSchema.parse({
+    headline: article.title,
+    core_event: firstParagraph.slice(0, 200),
+    entities: [],
+    timeline: [],
+    numbers: [],
+    causal_links: [],
+    disputes: [],
+    uncertain: [],
+  });
+}
+
 export async function extractFacts(article: Article): Promise<ExtractionResult> {
   const started = Date.now();
   const maxRounds = Math.min(appConfig.extract.maxRounds, MAX_EXTRACT_ROUNDS);
@@ -446,31 +466,41 @@ export async function extractFacts(article: Article): Promise<ExtractionResult> 
   for (let round = 1; round <= maxRounds; round += 1) {
     rounds = round;
 
-    const result = await completeJson<FactDraft>({
-      schemaName: "FactDraft",
-      schema: FactDraftSchema,
-      jsonSchema: EXTRACT_FACTS_JSON_SCHEMA,
-      systemPrompt: buildFactExtractionSystemPrompt({ spanMode: useSpans }),
-      userPrompt:
-        round === 1
-          ? buildFactExtractionUserPrompt({
-              title: article.title,
-              content: article.content,
-              spanText,
-            })
-          : buildFactExtractionRetryPrompt({
-              title: article.title,
-              content: article.content,
-              unverified: lastUnverified,
-              previous: previousRaw,
-              spanText,
-            }),
-      // 抽取要稳定，不要创意
-      temperature: 0.1,
-      // 事实清单是短 JSON；封顶 1500 token，防止小模型复读把一次抽取拖到几分钟
-      maxTokens: 1500,
-      validate: validateDraft,
-    });
+    let result;
+    try {
+      result = await completeJson<FactDraft>({
+        schemaName: "FactDraft",
+        schema: FactDraftSchema,
+        jsonSchema: EXTRACT_FACTS_JSON_SCHEMA,
+        systemPrompt: buildFactExtractionSystemPrompt({ spanMode: useSpans }),
+        userPrompt:
+          round === 1
+            ? buildFactExtractionUserPrompt({
+                title: article.title,
+                content: article.content,
+                spanText,
+              })
+            : buildFactExtractionRetryPrompt({
+                title: article.title,
+                content: article.content,
+                unverified: lastUnverified,
+                previous: previousRaw,
+                spanText,
+              }),
+        // 抽取要稳定，不要创意
+        temperature: 0.1,
+        // 事实清单是短 JSON；封顶 1500 token，防止小模型复读把一次抽取拖到几分钟
+        maxTokens: 1500,
+        validate: validateDraft,
+      });
+    } catch (error) {
+      // completeJson 内部已经重试过一次；这里再失败就不再耗时间，直接走降级。
+      // 3B 遇到数字密集的文章经常把数字当实体、evidence 只写一个数字，两轮都过不了校验。
+      console.log(
+        `[news2fable] 第 ${round} 轮抽取未通过校验：${(error as Error).message.slice(0, 160)}`,
+      );
+      break;
+    }
 
     attemptsTotal += result.attempts;
     provider = result.provider;
@@ -515,7 +545,23 @@ export async function extractFacts(article: Article): Promise<ExtractionResult> 
   }
 
   if (!best) {
-    throw new Error("事实抽取没有产出结果");
+    // 降级路径：模型两轮都没给出合规结构。用文章本身拼一个最小事实集，
+    // 并在告警里说清楚「为什么质量低、该怎么办」，不要让整个请求 422。
+    const degraded = fallbackFacts(article);
+    warnings.push(
+      "【抽取降级】模型两次都没能给出合规的事实结构（小模型遇到数字密集的文章时常见：把数字当实体、evidence 只写一个数字）。已用文章摘要代替，生成阶段将没有可核对的事实，建议换更大的 GGUF、改用 OpenAI 兼容接口，或粘贴一段短一些的新闻。",
+    );
+    return {
+      facts: degraded,
+      meta: {
+        rounds,
+        attempts: attemptsTotal,
+        provider,
+        model,
+        duration_ms: Date.now() - started,
+        warnings,
+      },
+    };
   }
 
   const facts = best.facts;

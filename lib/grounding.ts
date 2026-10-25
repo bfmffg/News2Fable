@@ -579,24 +579,56 @@ export function explainMiss(match: EvidenceMatch, evidence: string): string {
 }
 
 /* ------------------------------------------------------------------ *
- * 数字
+ * 数字规范化
  * ------------------------------------------------------------------ */
 
-/** 数字在原文/故事里可能出现的等价写法：归一化数字、中文数字、百分之… */
+/**
+ * 优化点（数字规范化）：把「约 20」「20 多」「20% 以上」这类近似说法剥成核心数字，
+ * 否则原文写「约 20」、故事写「20」会被判成丢数字 —— 这在新闻里极其常见。
+ */
+const APPROX_PREFIX = /^(大约|约|近|接近|超过|逾|不足|不到|多达|高达|将近|约莫|仅|只|超)+/;
+const APPROX_SUFFIX = /(左右|上下|以上|以下|多|余|开外)$/;
+
+/** 归一化后的「核心数字」：去掉约/近/多/余等修饰，保留数字本体。 */
+export function numberCore(value: string): string {
+  const norm = normalizeForMatch(value);
+  const core = norm.replace(APPROX_PREFIX, "").replace(APPROX_SUFFIX, "");
+  return core || norm;
+}
+
+/** 数字在原文/故事里可能出现的等价写法：阿拉伯数字、中文数字、百分之… */
 export function numberForms(value: string, unit = ""): string[] {
   const forms = new Set<string>();
   const norm = normalizeForMatch(value);
   if (norm) forms.add(norm);
 
-  const pure = value.trim();
-  if (!/^\d{1,4}$/.test(pure)) return [...forms].filter(Boolean);
-
-  const numeric = Number(pure);
-  const chinese = chineseInteger(numeric);
-  if (!chinese) return [...forms].filter(Boolean);
+  // 去掉「约/近/多/余」后再生成等价写法：「约 20」与「20」视为同一数字
+  const core = numberCore(value);
+  if (core) forms.add(core);
 
   const unitNorm = normalizeForMatch(unit);
   const isPercent = /[%％]/.test(unit) || /[%％]/.test(value);
+  // 小数（3.5 万）换算成中文会失真（3.5 万 ≠ 三十五万），所以只对整数生成中文写法
+  const hasDecimal = /[.．]/.test(value);
+
+  // 中文数字 → 阿拉伯数字（原文写「二十」，故事写「20」也要认）
+  const arabic = chineseToArabic(core);
+  if (arabic !== null) {
+    forms.add(String(arabic));
+    if (unitNorm) {
+      forms.add(core + unitNorm);
+      forms.add(String(arabic) + unitNorm);
+    }
+    if (isPercent) forms.add(`百分之${arabic}`);
+    return [...forms].filter(Boolean);
+  }
+
+  if (hasDecimal || !/^\d{1,4}$/.test(core)) return [...forms].filter(Boolean);
+
+  const numeric = Number(core);
+  const chinese = chineseInteger(numeric);
+  if (!chinese) return [...forms].filter(Boolean);
+
   // 「两」只用于「两个/两百/两千」这类写法，不能说「两十」
   const liang = /^二[百千万]?$/.test(chinese) ? `两${chinese.slice(1)}` : null;
 
@@ -612,9 +644,59 @@ export function numberForms(value: string, unit = ""): string[] {
   }
   if (isPercent) {
     forms.add(`百分之${chinese}`);
-    forms.add(`百分之${pure}`);
+    forms.add(`百分之${core}`);
   }
   return [...forms].filter(Boolean);
+}
+
+const CN_DIGIT_VALUE: Record<string, number> = {
+  零: 0,
+  一: 1,
+  二: 2,
+  两: 2,
+  三: 3,
+  四: 4,
+  五: 5,
+  六: 6,
+  七: 7,
+  八: 8,
+  九: 9,
+};
+const CN_UNIT_VALUE: Record<string, number> = {
+  十: 10,
+  百: 100,
+  千: 1000,
+  万: 10000,
+  亿: 100000000,
+};
+
+/**
+ * 中文数字 → 阿拉伯数字（「二十」→20、「三百」→300）。
+ * 只处理整数写法；带小数或量词的（如「两小时」）返回 null，交给上层按原文比对。
+ */
+export function chineseToArabic(text: string): number | null {
+  if (!text || !/^[零一二三四五六七八九十百千万亿两]+$/.test(text)) return null;
+  let total = 0;
+  let section = 0;
+  let digit = 0;
+  for (const ch of text) {
+    const value = CN_DIGIT_VALUE[ch];
+    if (value !== undefined) {
+      digit = value;
+      continue;
+    }
+    const unit = CN_UNIT_VALUE[ch];
+    if (unit === undefined) return null;
+    if (unit >= 10000) {
+      section = (section + digit) * unit;
+      total += section;
+      section = 0;
+    } else {
+      section += (digit || 1) * unit;
+    }
+    digit = 0;
+  }
+  return total + section + digit;
 }
 
 const CN_DIGITS = ["零", "一", "二", "三", "四", "五", "六", "七", "八", "九"];
@@ -671,6 +753,116 @@ export function numberNearSpan(
   const to = Math.min(index.norm.length, span[1] + radius);
   const window = index.norm.slice(from, to);
   return forms.some((form) => form && window.includes(form));
+}
+
+/* ------------------------------------------------------------------ *
+ * 实体名规范化（别名 / 简称 / 职务代称）
+ * ------------------------------------------------------------------ */
+
+/**
+ * 优化点（实体别名容忍）：新闻里同一个实体常换着叫 —— 全名「市图书馆」、简称「图书馆」、
+ * 职务代称「馆长」、指代「该馆 / 馆方」。只认全名会把正常故事判成「实体缺席」，
+ * 进而触发没必要的重写。
+ *
+ * 规则（都很保守，避免「任何机构都算同一个」）：
+ *   - 全名去首字、取后三字（市图书馆 → 图书馆），人物再取后两字（约瑟夫·拜登 → 拜登）；
+ *   - 职务称谓只在它本来就出现在该实体的事实文本里时才生效；
+ *   - 指代只在实体名含同一中心词时才生效（图书馆 → 该馆 / 馆方）。
+ */
+const TITLE_WORDS = [
+  "市长",
+  "副市长",
+  "省长",
+  "县长",
+  "区长",
+  "镇长",
+  "局长",
+  "馆长",
+  "校长",
+  "院长",
+  "所长",
+  "会长",
+  "主任",
+  "书记",
+  "部长",
+  "董事长",
+  "总经理",
+  "经理",
+  "负责人",
+  "发言人",
+  "主席",
+  "店主",
+  "店长",
+  "站长",
+  "厂长",
+  "村长",
+  "队长",
+];
+
+const ANAPHORA_FORMS: [string, string][] = [
+  ["该公司", "公司"],
+  ["该企业", "企业"],
+  ["该机构", "机构"],
+  ["该单位", "单位"],
+  ["该市", "市"],
+  ["该县", "县"],
+  ["该省", "省"],
+  ["该区", "区"],
+  ["该镇", "镇"],
+  ["该馆", "馆"],
+  ["该院", "院"],
+  ["该校", "校"],
+  ["该站", "站"],
+  ["该厂", "厂"],
+  ["馆方", "馆"],
+  ["校方", "校"],
+  ["院方", "院"],
+  ["当局", "政府"],
+  ["官方", "政府"],
+  ["当地政府", "政府"],
+  ["有关部门", "部门"],
+];
+
+/**
+ * 生成一个实体在故事里可能出现的各种叫法（全部是归一化后的字符串）。
+ * `text` 传该实体的事实文本（role + evidence），用来判断职务称谓是否成立。
+ * `anaphora` 默认 true：只在「实体是否出场」这类判断里用；
+ *   判断「它做了什么」时必须传 false —— 否则「馆方」会被同时算到「市图书馆」和「馆方」两个实体头上，
+ *   把一个实体的行为矛盾错记到另一个实体身上。
+ */
+export function entityNameForms(input: {
+  name: string;
+  type?: string;
+  text?: string;
+  anaphora?: boolean;
+}): string[] {
+  const norm = normalizeForMatch(input.name);
+  if (!norm) return [];
+  const forms = new Set<string>([norm]);
+
+  if (norm.length >= 4) {
+    forms.add(norm.slice(-3));
+    if (norm.length - 1 >= 3) forms.add(norm.slice(1));
+  }
+  if (input.type === "person" && norm.length >= 4) forms.add(norm.slice(-2));
+
+  const factText = normalizeForMatch(input.text ?? "");
+  if (factText) {
+    for (const title of TITLE_WORDS) {
+      if (factText.includes(title)) forms.add(title);
+    }
+  }
+
+  if (input.anaphora !== false) {
+    for (const [anaphor, head] of ANAPHORA_FORMS) {
+      if (!head) continue;
+      // 单字中心词要求落在实体名末尾（图书馆 → 该馆），否则「市财政局」会被算成「该市」
+      const matched = head.length === 1 ? norm.endsWith(head) : norm.includes(head);
+      if (matched) forms.add(anaphor);
+    }
+  }
+
+  return [...forms].filter((form) => form.length >= 2);
 }
 
 /* ------------------------------------------------------------------ *

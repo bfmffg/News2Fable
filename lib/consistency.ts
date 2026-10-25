@@ -2,7 +2,9 @@ import type { FidelityPolicy } from "@/lib/fidelity";
 import {
   buildArticleIndex,
   coverageRatio,
+  entityNameForms,
   normalizeForMatch,
+  numberCore,
   numberForms,
   phraseUsage,
   pickKeyPhrases,
@@ -124,6 +126,8 @@ const WEIGHTS: Record<string, number> = {
   causal: 2,
   behavior: 2,
   disputes: 2,
+  // 映射理由必须能挂到已验证事实（新增检查）
+  mapping: 2,
   tone: 1,
   structure: 1,
   phrases: 2,
@@ -173,20 +177,20 @@ function quote(text: string, max = 34): string {
 }
 
 /**
- * 实体名在故事里可能以简称出现（「市图书馆」→「图书馆」、「约瑟夫·拜登」→「拜登」）。
- * 只放宽到 3 字以上的片段，避免「大学」「公司」这类泛称造成假阳性。
+ * 实体在故事里的所有可能叫法（全名、简称、职务、指代）。
+ * 具体规则在 grounding.entityNameForms 里，这里只做一层收口，保证两处检查口径一致。
+ * `anaphora=false` 用于「它做了什么」这类判断，避免指代词串到别的实体头上。
  */
-function nameVariants(name: string, type: string): string[] {
-  const norm = normalizeForMatch(name);
-  const out = new Set<string>();
-  if (!norm) return [];
-  out.add(norm);
-  if (norm.length >= 4) {
-    out.add(norm.slice(-3));
-    if (norm.length - 1 >= 3) out.add(norm.slice(1));
-  }
-  if (type === "person" && norm.length >= 4) out.add(norm.slice(-2));
-  return [...out].filter((item) => item.length >= 2);
+function nameVariants(
+  entity: { name: string; type: string; role: string; evidence: string },
+  anaphora = true,
+): string[] {
+  return entityNameForms({
+    name: entity.name,
+    type: entity.type,
+    text: `${entity.role} ${entity.evidence}`,
+    anaphora,
+  });
 }
 
 /**
@@ -395,7 +399,9 @@ export function checkConsistency(input: {
   for (const item of trustedNumbers) {
     const label = `${item.value}${item.unit}`.trim();
     const forms = numberForms(item.value, item.unit);
-    const primary = normalizeForMatch(item.value);
+    // 高保真要求「写法接近原文」，所以逐字比对时用的是去掉「约/近/多」之后的核心数字；
+    // 中文↔阿拉伯的等价转换由 forms 承担，只在 explained / symbolic 策略下才放开。
+    const primary = numberCore(item.value);
     const strictHit = primary.length > 0 && storyNorm.includes(primary);
     const anyHit = strictHit || forms.some((form) => form && storyNorm.includes(form));
 
@@ -448,7 +454,7 @@ export function checkConsistency(input: {
   const trustedEntities = facts.entities.filter((item) => item.verified);
   const entityMissing: string[] = [];
   for (const entity of trustedEntities) {
-    const variants = nameVariants(entity.name, entity.type);
+    const variants = nameVariants(entity);
     const direct = variants.some((name) => storyNorm.includes(name));
     const mapping = structure.character_mapping.find((item) => {
       const real = normalizeForMatch(item.real_entity);
@@ -498,7 +504,8 @@ export function checkConsistency(input: {
   let behaviorOk = 0;
 
   for (const entity of trustedEntities) {
-    const variants = nameVariants(entity.name, entity.type);
+    // 行为核对用严格称呼（不含「馆方」「该馆」这类指代），避免把别的实体的动作算过来
+    const variants = nameVariants(entity, false);
     const mapping = structure.character_mapping.find((item) => {
       const real = normalizeForMatch(item.real_entity);
       return real.length > 0 && variants.some((name) => real.includes(name) || name.includes(real));
@@ -802,7 +809,118 @@ export function checkConsistency(input: {
     missing: [...silentDisputes, ...oneSided],
   });
 
-  /* 7. 文风：新闻腔是「新闻摘要套壳」的典型特征 */
+  /* 7. 角色映射依据：映射理由必须能挂到已验证事实上，而不是凭功能类比硬凑 */
+  const mappingConflicts: ConsistencyIssue[] = [];
+  const mappingUnsupported: string[] = [];
+  let mappingChecked = 0;
+  let mappingOk = 0;
+
+  for (const mapping of structure.character_mapping) {
+    const realNorm = normalizeForMatch(mapping.real_entity);
+    if (!realNorm) continue;
+    const entity = trustedEntities.find((candidate) =>
+      nameVariants(candidate, false).some(
+        (form) => realNorm.includes(form) || form.includes(realNorm),
+      ),
+    );
+    if (!entity) continue; // 映射到了未通过定位的实体，没有事实可核对
+
+    mappingChecked += 1;
+    const forms = nameVariants(entity, false);
+    const factText = `${entity.role} ${entity.evidence}`.trim();
+    const factNorm = normalizeForMatch(factText);
+    const mappingText = `${mapping.description} ${mapping.interest} ${mapping.power_position}`.trim();
+    const mappingNorm = normalizeForMatch(mappingText);
+
+    // ① 理由与事实相反（原文「拒绝」，理由写成「同意」）
+    const conflicts = behaviorConflicts(factText, mappingText);
+
+    // ② 理由有没有引用事实：名字/称谓、动作词、数字，或与该实体相关的因果 / 争议
+    const anchors = [
+      ...forms,
+      ...polarityIn(factText).map((item) => item.word),
+      ...(factText.match(/\d+(?:\.\d+)?/g) ?? []),
+    ];
+    const anchoredByText =
+      anchors.some((anchor) => anchor && mappingNorm.includes(normalizeForMatch(anchor))) ||
+      coverageRatio(factNorm, normalizeForMatch(mapping.description)) >= 0.3;
+
+    const relatedCausal = trustedCausal.filter((link) =>
+      forms.some(
+        (form) =>
+          normalizeForMatch(link.cause).includes(form) ||
+          normalizeForMatch(link.effect).includes(form),
+      ),
+    );
+    const anchoredByCausal = relatedCausal.some(
+      (link) =>
+        coverageRatio(mappingNorm, normalizeForMatch(link.cause)) >= 0.5 ||
+        coverageRatio(mappingNorm, normalizeForMatch(link.effect)) >= 0.5,
+    );
+
+    const relatedDisputes = trustedDisputes.filter((dispute) =>
+      forms.some((form) => normalizeForMatch(dispute.topic).includes(form)),
+    );
+    const anchoredByDispute = relatedDisputes.some(
+      (dispute) =>
+        coverageRatio(mappingNorm, normalizeForMatch(dispute.topic)) >= 0.5 ||
+        dispute.positions.some(
+          (position) => coverageRatio(mappingNorm, normalizeForMatch(position)) >= 0.5,
+        ),
+    );
+
+    if (conflicts.length > 0) {
+      const issue: ConsistencyIssue = {
+        check: "mapping",
+        kind: "contradiction",
+        severity: policy.band === "high" ? "fail" : "warn",
+        fact: `映射「${mapping.real_entity} → ${mapping.fable_role}」的理由与原文相反（原文：${quote(entity.role || entity.evidence, 28)}）`,
+        story: `理由写的是「${quote(mapping.description, 30)}」`,
+        hint: `映射理由要基于事实：${conflicts[0]}。请改成原文里的行为/立场/因果，或换一个依据。`,
+      };
+      issues.push(issue);
+      mappingConflicts.push(issue);
+      continue;
+    }
+
+    if (anchoredByText || anchoredByCausal || anchoredByDispute) {
+      mappingOk += 1;
+      continue;
+    }
+
+    mappingUnsupported.push(`${mapping.real_entity}（理由没引用已验证事实）`);
+    issues.push({
+      check: "mapping",
+      kind: "weak",
+      severity: "warn",
+      fact: `映射「${mapping.real_entity} → ${mapping.fable_role}」的理由没有引用事实（原文：${quote(entity.role || entity.evidence, 28)}）`,
+      story: `理由写的是「${quote(mapping.description, 30)}」`,
+      hint: "理由里要带上它在事实中的具体行为、立场或因果，不要只写「因为它是主角」这类功能类比。",
+    });
+  }
+
+  const mappingRatio = mappingChecked === 0 ? 1 : mappingOk / mappingChecked;
+  const mappingThreshold =
+    policy.band === "high" ? 0.85 : policy.band === "medium" ? 0.65 : 0.4;
+  const mappingStatus: CheckStatus =
+    mappingChecked === 0
+      ? "pass"
+      : mappingConflicts.length > 0 && policy.band === "high"
+        ? "fail"
+        : statusFromRatio(mappingRatio, mappingThreshold);
+  checks.push({
+    id: "mapping",
+    label: "映射依据",
+    status: mappingStatus,
+    detail:
+      mappingChecked === 0
+        ? "没有可核对的角色映射（实体均未通过原文定位）"
+        : `${mappingOk}/${mappingChecked} 条映射理由能对上已验证事实${mappingConflicts.length > 0 ? `，其中 ${mappingConflicts.length} 条与事实相反` : ""}${mappingUnsupported.length > 0 ? `，${mappingUnsupported.length} 条没引用事实` : ""}（要求 ${percent(mappingThreshold)}）`,
+    ratio: mappingRatio,
+    missing: [...mappingConflicts.map((issue) => issue.fact), ...mappingUnsupported],
+  });
+
+  /* 8. 文风：新闻腔是「新闻摘要套壳」的典型特征 */
   const toneHits: { label: string; text: string }[] = [];
   for (const phrase of BANNED_PHRASES) {
     if (fullStory.includes(phrase)) toneHits.push({ label: "新闻用语", text: phrase });
@@ -832,7 +950,7 @@ export function checkConsistency(input: {
     missing: hits,
   });
 
-  /* 8. 结构：full_story 必须是独立成篇，而不是三段拼接 */
+  /* 9. 结构：full_story 必须是独立成篇，而不是三段拼接 */
   const partsLength =
     structure.beginning.length + structure.conflict.length + structure.resolution.length;
   const lengthRatio = partsLength === 0 ? 1 : fullStory.length / partsLength;
@@ -862,7 +980,7 @@ export function checkConsistency(input: {
   });
 
   /**
-   * 9. 原文短语复用（span 先行的生成侧验收）。
+   * 10. 原文短语复用（span 先行的生成侧验收）。
    *
    * 高保真（fidelity ≥ 80）时，故事不能只是「意思对」，还要把原文的关键表述留下：
    * 这些短语都是 pickKeyPhrases 从已验证 evidence 里截出来的连续子串，
@@ -900,7 +1018,7 @@ export function checkConsistency(input: {
   }
 
   /**
-   * 10. 事实可信度：如果抽取到的事实全部没通过原文定位，后面的检查其实没有依据，
+   * 11. 事实可信度：如果抽取到的事实全部没通过原文定位，后面的检查其实没有依据，
    * 必须显式说出来，否则「全部跳过」会算出一个虚高的分数。
    */
   const totalFactItems =
@@ -1005,6 +1123,11 @@ export function collectRepairIssues(input: {
   for (const issue of byCheck("disputes").slice(0, 3)) {
     const tag = issue.kind === "one_sided" ? "争议单边" : "争议缺失";
     push(`【${tag}】${issue.fact}。${issue.story ? `故事里对应的是 ${issue.story}。` : ""}${issue.hint}`);
+  }
+
+  for (const issue of byCheck("mapping").slice(0, 3)) {
+    const tag = issue.kind === "contradiction" ? "映射与事实相反" : "映射缺依据";
+    push(`【${tag}】${issue.fact}。${issue.story ? `${issue.story}。` : ""}${issue.hint}`);
   }
 
   for (const issue of byCheck("numbers").slice(0, 4)) {

@@ -275,9 +275,15 @@ export type ExtractionResult = {
  *
  * 注意这里不做任何故事化，输出只有事实。
  */
+/**
+ * 抽取最多 2 轮：初抽 + 1 次重抽。
+ * 本地小模型重抽的收益衰减很快，多轮只会拖长响应；两轮仍不达标就走降级（标黄 + 生成阶段排除）。
+ */
+const MAX_EXTRACT_ROUNDS = 2;
+
 export async function extractFacts(article: Article): Promise<ExtractionResult> {
   const started = Date.now();
-  const maxRounds = appConfig.extract.maxRounds;
+  const maxRounds = Math.min(appConfig.extract.maxRounds, MAX_EXTRACT_ROUNDS);
   const warnings: string[] = [];
 
   // span 先行模式：切片段。片段太少（正文很短）或编号盖不全正文（正文过长）时退回普通模式，
@@ -389,9 +395,9 @@ export async function extractFacts(article: Article): Promise<ExtractionResult> 
   } else if (best.coverage < accept) {
     const unverifiedCount = facts.grounding.total - facts.grounding.verified;
     warnings.push(
-      `多轮抽取后证据定位率仍只有 ${Math.round(best.coverage * 100)}%（目标 ${Math.round(
-        accept * 100,
-      )}%）。已保留定位率最高的一轮；${unverifiedCount} 条未定位事实会标黄，并在生成阶段被排除。`,
+      `【部分事实未通过验证】${maxRounds} 轮抽取后证据定位率仍只有 ${Math.round(
+        best.coverage * 100,
+      )}%（目标 ${Math.round(accept * 100)}%）。已保留定位率最高的一轮：${unverifiedCount} 条未定位事实会标黄，并在生成阶段被排除。`,
     );
   }
   if (useSpans && best.spanTotal > 0 && best.spanFilled * 2 < best.spanTotal) {

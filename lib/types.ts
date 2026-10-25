@@ -122,7 +122,15 @@ export const ExtractedFactsSchema = z.object({
 });
 export type ExtractedFacts = z.infer<typeof ExtractedFactsSchema>;
 
-/** 模型实际输出的抽取草稿（服务端再补 id / verified / grounding）。 */
+/**
+ * 模型实际输出的抽取草稿（服务端再补 id / verified / grounding）。
+ *
+ * span 是「span 先行」模式的锚点：模型先选定原文里的某个编号片段（S12），
+ * 再从该片段里逐字复制 evidence。它只是定位提示，服务端仍以 evidence 的
+ * 逐字对齐结果为准；span 填错或留空不会让事实通过，只会让重抽提示更精确。
+ */
+const DraftSpanSchema = z.string().default("");
+
 export const FactDraftSchema = z.object({
   headline: z.string().min(1),
   core_event: z.string().min(1),
@@ -133,6 +141,7 @@ export const FactDraftSchema = z.object({
         type: EntityTypeSchema,
         role: z.string(),
         evidence: z.string(),
+        span: DraftSpanSchema,
       }),
     )
     .min(1),
@@ -141,6 +150,7 @@ export const FactDraftSchema = z.object({
       time: z.string(),
       event: z.string().min(1),
       evidence: z.string(),
+      span: DraftSpanSchema,
     }),
   ),
   numbers: z.array(
@@ -149,6 +159,7 @@ export const FactDraftSchema = z.object({
       unit: z.string(),
       meaning: z.string(),
       evidence: z.string(),
+      span: DraftSpanSchema,
     }),
   ),
   causal_links: z.array(
@@ -156,6 +167,7 @@ export const FactDraftSchema = z.object({
       cause: z.string().min(1),
       effect: z.string().min(1),
       evidence: z.string(),
+      span: DraftSpanSchema,
     }),
   ),
   disputes: z.array(
@@ -163,6 +175,7 @@ export const FactDraftSchema = z.object({
       topic: z.string().min(1),
       positions: z.array(z.string()),
       evidence: z.string(),
+      span: DraftSpanSchema,
     }),
   ),
   uncertain: z.array(z.string()),
@@ -419,8 +432,9 @@ export const EXTRACT_FACTS_JSON_SCHEMA = {
           type: { type: "string", enum: ["person", "organization", "place", "group", "other"] },
           role: { type: "string", maxLength: 160 },
           evidence: { type: "string", maxLength: 200 },
+          span: { type: "string", maxLength: 12 },
         },
-        required: ["name", "type", "role", "evidence"],
+        required: ["name", "type", "role", "evidence", "span"],
       },
     },
     timeline: {
@@ -433,8 +447,9 @@ export const EXTRACT_FACTS_JSON_SCHEMA = {
           time: { type: "string", maxLength: 60 },
           event: { type: "string", maxLength: 200 },
           evidence: { type: "string", maxLength: 200 },
+          span: { type: "string", maxLength: 12 },
         },
-        required: ["time", "event", "evidence"],
+        required: ["time", "event", "evidence", "span"],
       },
     },
     numbers: {
@@ -448,8 +463,9 @@ export const EXTRACT_FACTS_JSON_SCHEMA = {
           unit: { type: "string", maxLength: 20 },
           meaning: { type: "string", maxLength: 120 },
           evidence: { type: "string", maxLength: 200 },
+          span: { type: "string", maxLength: 12 },
         },
-        required: ["value", "unit", "meaning", "evidence"],
+        required: ["value", "unit", "meaning", "evidence", "span"],
       },
     },
     causal_links: {
@@ -462,8 +478,9 @@ export const EXTRACT_FACTS_JSON_SCHEMA = {
           cause: { type: "string", maxLength: 160 },
           effect: { type: "string", maxLength: 160 },
           evidence: { type: "string", maxLength: 200 },
+          span: { type: "string", maxLength: 12 },
         },
-        required: ["cause", "effect", "evidence"],
+        required: ["cause", "effect", "evidence", "span"],
       },
     },
     disputes: {
@@ -480,8 +497,9 @@ export const EXTRACT_FACTS_JSON_SCHEMA = {
             items: { type: "string", maxLength: 160 },
           },
           evidence: { type: "string", maxLength: 200 },
+          span: { type: "string", maxLength: 12 },
         },
-        required: ["topic", "positions", "evidence"],
+        required: ["topic", "positions", "evidence", "span"],
       },
     },
     uncertain: {

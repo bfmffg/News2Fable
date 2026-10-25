@@ -1,6 +1,6 @@
 import { checkConsistency, collectRepairIssues, withJudge } from "@/lib/consistency";
 import { buildFidelityPolicy, policySnapshot, type FidelityPolicy } from "@/lib/fidelity";
-import { normalizeForMatch, pickVerifiedFacts } from "@/lib/grounding";
+import { normalizeForMatch, pickKeyPhrases, pickVerifiedFacts } from "@/lib/grounding";
 import { completeJson, completeText } from "@/lib/llm";
 import {
   buildFactCheckJudgeSystemPrompt,
@@ -124,6 +124,8 @@ async function writeFullStory(input: {
   policy: FidelityPolicy;
   mode: GenerateRequest["mode"];
   ageHint?: GenerateRequest["age_hint"];
+  /** 高保真时要求逐字复用的原文关键短语 */
+  keyPhrases?: string[];
 }): Promise<{ text: string; attempts: number; degraded: boolean; warnings: string[] }> {
   const minChars =
     input.policy.band === "high" ? 340 : input.policy.band === "medium" ? 420 : 380;
@@ -140,6 +142,7 @@ async function writeFullStory(input: {
         facts: input.facts,
         policy: input.policy,
         mode: input.mode,
+        keyPhrases: input.keyPhrases,
       }),
       temperature: Math.min(0.95, input.policy.temperature + 0.08),
       minChars,
@@ -198,12 +201,17 @@ export async function generateFable(request: GenerateRequest): Promise<FableOutp
 
   const structure = structureResult.data;
 
+  // span 先行在生成侧的落点：高保真不再允许自由改写，必须复用原文关键短语。
+  // 这些短语来自已验证 evidence 的连续子串，写进提示词就是「可执行的约束」而不是「请注意忠实」。
+  const keyPhrases = policy.fidelity >= 80 ? pickKeyPhrases(usableFacts, 10) : [];
+
   const story = await writeFullStory({
     structure,
     facts: usableFacts,
     policy,
     mode: request.mode,
     ageHint: request.age_hint,
+    keyPhrases,
   });
   warnings.push(...story.warnings);
 

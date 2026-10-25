@@ -58,6 +58,11 @@ export const appConfig = {
     maxRounds: clamp(readNumber("EXTRACT_MAX_ROUNDS", 2), 1, 3),
     /** 定位率达到该值就不再重抽 */
     acceptCoverage: clamp(readNumber("EXTRACT_ACCEPT_COVERAGE", 0.7), 0, 1),
+    /**
+     * span 先行模式：把正文切成编号片段，让模型「先选片段再复制」。
+     * 设为 off 可退回旧行为（直接给整篇正文，模型自己组织 evidence）。
+     */
+    spanMode: (process.env.EXTRACT_SPAN_MODE ?? "span").trim().toLowerCase() !== "off",
   },
 } as const;
 

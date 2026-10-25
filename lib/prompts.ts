@@ -27,7 +27,19 @@ function percent(value: number): string {
  * 第一阶段：事实抽取
  * ------------------------------------------------------------------ */
 
-export function buildFactExtractionSystemPrompt(): string {
+/**
+ * 「span 先行」模式：把原文切成编号片段，模型先选片段再复制。
+ * 好处是把「组织语言」这一步从抽取里彻底拿掉 —— 模型只需要做选择题 + 复制。
+ */
+const SPAN_RULES = `【span 先行（本模式的核心规则）】
+原文在下方以编号片段的形式给出，每条形如 [S12] 一段原文。
+1. 先为每条事实选定一个片段编号，写进 span 字段（例如 "S12"）。选片段的标准：这段话里能同时看到这条事实的关键信息。
+2. 然后从【该片段内部】复制一段连续字符作为 evidence，不要跨片段拼。
+3. 如果一个片段里放不下这条事实，说明它其实包含两个事实：拆成两条，各选一个片段。
+4. span 填错不会让事实通过：服务端会用 evidence 回原文重新对齐。但填对能让重抽提示更准确，所以请认真选。`;
+
+export function buildFactExtractionSystemPrompt(input: { spanMode?: boolean } = {}): string {
+  const spanRules = input.spanMode ? `\n${SPAN_RULES}\n` : "";
   return `你是新闻事实抽取器，不是评论员，也不是故事作者。你的唯一任务是把原文中【明确写出】的信息抄成结构化 JSON。
 
 铁律（违反任何一条都算失败）：
@@ -40,10 +52,10 @@ export function buildFactExtractionSystemPrompt(): string {
 4. 不做道德评价，不判断对错，不补充常识背景。
 5. 人名、机构名、地名保持原文用词，不翻译、不缩写、不替换成代称。
 6. 数字只抄原文写法（如"20 个""3.5%""两小时"），不要换算成别的单位或四舍五入；
-   numbers[].value 必须与原文写法一致，且该条 evidence 里必须出现这个数字本身。
+   numbers[].value 必须与原文写法一致，且该条 evidence 里（或紧邻位置）必须出现这个数字本身。
 7. 争议点只记录原文呈现的分歧：谁说了什么、谁反对什么。只有一方发声时，positions 只放这一方，不要替另一方编造立场；positions 里的句子同样要逐字摘自原文。
 8. 无法确认是否成立的信息放进 uncertain，不要写进 core_event / timeline。
-
+${spanRules}
 【正误对照】（这是最容易出错的地方，务必看清）
 原文：市图书馆新增 20 个儿童阅读座位，周末延长开放两小时。
 - 正确 evidence：「市图书馆新增 20 个儿童阅读座位」
@@ -61,18 +73,26 @@ export function buildFactExtractionSystemPrompt(): string {
 字段定义：
 - headline：一句话事实标题，不含评价。
 - core_event：2-3 句客观陈述，只包含原文明确给出的事实。
-- entities：关键实体。name 用原文名称；type 只能是 person/organization/place/group/other；role 写它在事件中实际做了什么（不是头衔宣传）；evidence 原文片段。
-- timeline：按时间顺序的关键事件。time 用原文说法（没有就 ""）；event 一句话；evidence 原文片段。
-- numbers：重要数字、比例、时间、金额。value 只写数字部分；unit 写单位；meaning 写这个数字指什么；evidence 原文片段。
+- entities：关键实体。name 用原文名称；type 只能是 person/organization/place/group/other；role 写它在事件中实际做了什么（不是头衔宣传）；evidence 原文片段；span 片段编号。
+- timeline：按时间顺序的关键事件。time 用原文说法（没有就 ""）；event 一句话；evidence 原文片段；span 片段编号。
+- numbers：重要数字、比例、时间、金额。value 只写数字部分；unit 写单位；meaning 写这个数字指什么；evidence 原文片段；span 片段编号。
 - causal_links：原文明确给出的因果（"因为…所以…""为了…""导致…"）。原文没有明确因果就给空数组，不要用常识补。
-- disputes：争议点。topic 写争议是什么；positions 写各方说法（原文引述，不加工）；evidence 原文片段。
+- disputes：争议点。topic 写争议是什么；positions 写各方说法（原文引述，不加工）；evidence 原文片段；span 片段编号。
 - uncertain：原文含糊、双方说法冲突、信息缺失的地方。
 
 ${JSON_ONLY_RULE}`;
 }
 
-export function buildFactExtractionUserPrompt(input: { title?: string; content: string }): string {
+export function buildFactExtractionUserPrompt(input: {
+  title?: string;
+  content: string;
+  /** span 先行模式下传入编号片段（已渲染成 [S1] … 的文本） */
+  spanText?: string;
+}): string {
   const title = input.title?.trim() ? `给定标题：${input.title.trim()}\n\n` : "";
+  if (input.spanText) {
+    return `${title}请抽取下面新闻的关键事实。原文已切成编号片段，请先选片段（span）再从片段里逐字复制 evidence。\n\n【原文片段】\n${input.spanText}`;
+  }
   return `${title}请抽取下面新闻的关键事实。记住：evidence 必须是原文中【连续、逐字】的片段，输出前逐条回原文核对一遍。\n\n${input.content}`;
 }
 
@@ -87,15 +107,23 @@ export function buildFactExtractionRetryPrompt(input: {
   content: string;
   unverified: string[];
   previous: string;
+  /** span 先行模式下传入编号片段 */
+  spanText?: string;
 }): string {
   const title = input.title?.trim() ? `给定标题：${input.title.trim()}\n\n` : "";
   const list = input.unverified.slice(0, 12).map((item) => `- ${item}`).join("\n");
+  const spanNote = input.spanText
+    ? `\n本模式要求 span 先行：每条事实先选一个编号片段，再从该片段内部复制连续字符。上面提示里给出的片段编号，就是原文里能支撑这条事实的位置。\n`
+    : "";
+  const source = input.spanText
+    ? `原文片段（唯一依据，编号不可改）：\n${input.spanText}`
+    : `原文（唯一依据）：\n${input.content}`;
   return `${title}上一轮抽取中，下面这些事实的 evidence 在原文里【定位不到】，说明你改写了原文、拼接了不相邻的句子，或者凭常识补全了：
 
 ${list || "- （无）"}
-
+${spanNote}
 处理方式（必须逐条执行）：
-1. 如果这条事实原文确实写了：直接从我给出的「原文最接近的片段」里复制连续字符作为 evidence，不要自己重新组织语言。
+1. 如果这条事实原文确实写了：直接从我给出的「原文最接近的片段」里复制连续字符作为 evidence，并把这个片段的编号填进 span，不要自己重新组织语言。
 2. 如果原文没有写：删除这条事实（以及对应的数字/因果），不要编造证据来凑。
 3. 删除后如果某个分类空了，就保留空数组，不要为了凑数量新增原文没有的内容。
 4. 其余已经定位成功的字段保持不变。
@@ -103,8 +131,7 @@ ${list || "- （无）"}
 上一轮输出（供参考，可修正）：
 ${input.previous}
 
-原文（唯一依据）：
-${input.content}
+${source}
 
 请重新输出完整的抽取 JSON。${JSON_ONLY_RULE}`;
 }
@@ -263,6 +290,11 @@ export function buildFullStorySystemPrompt(input: {
 }): string {
   const { policy, mode } = input;
   const name = MODE_NAMES[mode];
+  // span 先行在生成侧的体现：高保真不再允许「自由改写」，必须复用原文关键短语
+  const phraseRule =
+    policy.fidelity >= 80
+      ? `10. 高保真要求「原文短语复用」：用户消息里【必须保留的原文关键短语】中的每一条，都要在正文里原样出现一次（可以嵌在你的句子里，但字词顺序不能改）。这不是建议，写完后会被逐条核对。`
+      : "";
   return `你是${name}作者。现在给你一个已经定好的故事骨架和事实清单，请把它写成一篇完整、连贯、可以直接朗读的${name}。
 
 写作要求：
@@ -275,6 +307,7 @@ export function buildFullStorySystemPrompt(input: {
 7. 最后一段自然收束到 moral 的意思，但不要原样抄写 moral 句子，也不要写"这个故事告诉我们"之外的作者旁白。
 8. 不要出现"据悉""记者""报道称""据了解""采访"等新闻用语。
 9. 写完后自查用户消息里的【必现清单】：每个数字、每个事件、每个争议方都要在正文里出现过；缺哪个就补进最合适的那一段，不要另起一段清单。
+${phraseRule}
 
 ${modeStyleForFullStory(mode)}
 
@@ -290,6 +323,8 @@ export function buildFullStoryUserPrompt(input: {
   facts: ExtractedFacts;
   policy: FidelityPolicy;
   mode: GenerationMode;
+  /** 高保真时由 pickKeyPhrases 生成的原文关键短语 */
+  keyPhrases?: string[];
 }): string {
   const mapping = input.structure.character_mapping
     .map(
@@ -311,6 +346,14 @@ export function buildFullStoryUserPrompt(input: {
 ${mapping || "（无）"}
 
 ${mustKeepChecklist(input.facts)}
+${
+  input.keyPhrases && input.keyPhrases.length > 0
+    ? `
+【必须保留的原文关键短语】（以下每条都要在正文里逐字出现一次，可以嵌进你自己的句子里）
+${input.keyPhrases.map((phrase) => `- ${phrase}`).join("\n")}
+`
+    : ""
+}
 
 【必须保留的事实】
 核心事件：${input.facts.core_event}

@@ -1,5 +1,12 @@
 import type { FidelityPolicy } from "@/lib/fidelity";
-import { coverageRatio, normalizeForMatch, numberForms } from "@/lib/grounding";
+import {
+  coverageRatio,
+  normalizeForMatch,
+  numberForms,
+  phraseUsage,
+  pickKeyPhrases,
+  toleranceForFidelity,
+} from "@/lib/grounding";
 import type {
   CheckStatus,
   FactCheckItem,
@@ -62,11 +69,12 @@ const WEIGHTS: Record<string, number> = {
   disputes: 1,
   tone: 1,
   structure: 1,
+  phrases: 2,
   grounding: 2,
 };
 
-/** 这三项是「事实骨架」，任何一项 fail 都不该被文风分掩盖。 */
-const HARD_CHECKS = new Set(["numbers", "entities", "events"]);
+/** 这些是「事实骨架」，任何一项 fail 都不该被文风分掩盖。 */
+const HARD_CHECKS = new Set(["numbers", "entities", "events", "phrases"]);
 
 function statusFromRatio(ratio: number, threshold: number): CheckStatus {
   if (ratio >= threshold) return "pass";
@@ -434,7 +442,36 @@ export function checkConsistency(input: {
   });
 
   /**
-   * 8. 事实可信度：如果抽取到的事实全部没通过原文定位，后面的检查其实没有依据，
+   * 8. 原文短语复用（span 先行的生成侧验收）。
+   *
+   * 高保真（fidelity ≥ 80）时，故事不能只是「意思对」，还要把原文的关键表述留下：
+   * 这些短语都是 pickKeyPhrases 从已验证 evidence 里截出来的连续子串，
+   * 所以要求「逐字出现」是合理的；容忍度按 fidelity 走，避免高保真被同义改写蒙混过去。
+   */
+  const keyPhrases = policy.fidelity >= 80 ? pickKeyPhrases(facts, 10) : [];
+  if (keyPhrases.length > 0) {
+    const tolerance = toleranceForFidelity(policy.fidelity);
+    const phraseMissing: string[] = [];
+    for (const phrase of keyPhrases) {
+      const usage = phraseUsage(fullStory, phrase, tolerance);
+      if (!usage.used) {
+        phraseMissing.push(`${phrase}（最接近处 ${percent(usage.similarity)}）`);
+      }
+    }
+    const phraseRatio = 1 - phraseMissing.length / keyPhrases.length;
+    const phraseThreshold = policy.fidelity >= 90 ? 0.9 : 0.75;
+    checks.push({
+      id: "phrases",
+      label: "原文短语复用",
+      status: statusFromRatio(phraseRatio, phraseThreshold),
+      detail: `${keyPhrases.length - phraseMissing.length}/${keyPhrases.length} 条原文关键短语被保留（保真度 ${policy.fidelity} 要求 ≥ ${percent(phraseThreshold)}，且必须是原话而不是同义改写）`,
+      ratio: phraseRatio,
+      missing: phraseMissing,
+    });
+  }
+
+  /**
+   * 9. 事实可信度：如果抽取到的事实全部没通过原文定位，后面的检查其实没有依据，
    * 必须显式说出来，否则「全部跳过」会算出一个虚高的分数。
    */
   const totalFactItems =
@@ -566,6 +603,16 @@ export function collectRepairIssues(input: {
     );
   }
 
+  const phrases = byId("phrases");
+  if (phrases && phrases.status !== "pass" && phrases.missing.length > 0) {
+    lines.push(
+      `原文短语没保留：${phrases.missing
+        .slice(0, 4)
+        .map((item) => item.replace(/（.*）$/, ""))
+        .join("；")}。这些是原文里的原话，请把它们原样嵌进正文（可以加前后文，但不能换说法）。`,
+    );
+  }
+
   const structure = byId("structure");
   if (structure && structure.status !== "pass") {
     lines.push(
@@ -578,8 +625,10 @@ export function collectRepairIssues(input: {
   }
 
   // 保真度越高，越要强调「只换包装」
-  if (policy.band === "high") {
-    lines.push("本次为高保真：人名、机构名、数字、因果方向一律不得改动，只允许改写叙述方式。");
+  if (policy.fidelity >= 80) {
+    lines.push(
+      "本次为高保真：人名、机构名、数字、因果方向一律不得改动，原文关键短语要逐字保留，只允许改写叙述方式。",
+    );
   }
 
   return lines.slice(0, 9);

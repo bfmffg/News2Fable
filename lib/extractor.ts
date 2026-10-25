@@ -1,7 +1,14 @@
 import { JSDOM } from "jsdom";
 import { Readability } from "@mozilla/readability";
 import { appConfig } from "@/lib/config";
-import { numberForms, normalizeForMatch, verifyDraft } from "@/lib/grounding";
+import {
+  buildArticleSpans,
+  numberForms,
+  normalizeForMatch,
+  renderSpans,
+  verifyDraft,
+  type ArticleSpan,
+} from "@/lib/grounding";
 import { completeJson } from "@/lib/llm";
 import {
   buildFactExtractionRetryPrompt,
@@ -89,6 +96,8 @@ const EVIDENCE_MAX = 120;
 type EvidenceItem = {
   label: string;
   evidence: string;
+  /** 模型标注的片段编号（span 先行模式） */
+  span: string;
   /** 数字类事实需要额外确认 evidence 里出现了这个数字 */
   numberValue?: string;
   numberUnit?: string;
@@ -96,24 +105,32 @@ type EvidenceItem = {
 
 function collectEvidence(draft: FactDraft): EvidenceItem[] {
   return [
-    ...draft.entities.map((item) => ({ label: `实体「${item.name}」`, evidence: item.evidence })),
+    ...draft.entities.map((item) => ({
+      label: `实体「${item.name}」`,
+      evidence: item.evidence,
+      span: item.span,
+    })),
     ...draft.timeline.map((item) => ({
       label: `时间线「${item.event.slice(0, 20)}」`,
       evidence: item.evidence,
+      span: item.span,
     })),
     ...draft.numbers.map((item) => ({
       label: `数字「${item.value}${item.unit}」`,
       evidence: item.evidence,
+      span: item.span,
       numberValue: item.value,
       numberUnit: item.unit,
     })),
     ...draft.causal_links.map((item) => ({
       label: `因果「${item.cause.slice(0, 16)}」`,
       evidence: item.evidence,
+      span: item.span,
     })),
     ...draft.disputes.map((item) => ({
       label: `争议「${item.topic.slice(0, 16)}」`,
       evidence: item.evidence,
+      span: item.span,
     })),
   ];
 }
@@ -124,8 +141,11 @@ function collectEvidence(draft: FactDraft): EvidenceItem[] {
  * 这一层只做「不依赖原文就能判断」的硬约束，目的是在 verifyDraft 之前就挡掉
  * 明显的糊弄式输出（空证据、占位符、把整段话抄成一条证据、数字和证据对不上）。
  * 依赖原文的逐字定位交给 verifyDraft —— 那里有全文，可以给出「原文其实这么写」。
+ *
+ * span 先行模式下额外核对片段编号：编号必须是服务端真实切出来的那些，
+ * 编一个不存在的编号说明模型没有真的去选片段。
  */
-function validateDraft(draft: FactDraft): string[] {
+function validateDraft(draft: FactDraft, spanIds?: Set<string>): string[] {
   const issues: string[] = [];
 
   if (draft.entities.length === 0) {
@@ -214,6 +234,30 @@ function validateDraft(draft: FactDraft): string[] {
     );
   }
 
+  // span 先行：编号必须是真实存在的片段，否则说明模型在编
+  if (spanIds && spanIds.size > 0) {
+    const invalid = items.filter(
+      (item) => item.span.trim() && !spanIds.has(item.span.trim().toUpperCase()),
+    );
+    if (invalid.length > 0) {
+      issues.push(
+        `以下事实的 span 编号在原文片段表里不存在：${invalid
+          .slice(0, 6)
+          .map((item) => `${item.label}（span=${item.span}）`)
+          .join("、")}。请只使用原文里给出的 [S1]…[Sn] 编号。`,
+      );
+    }
+    const emptySpan = items.filter((item) => !item.span.trim());
+    if (emptySpan.length * 2 > items.length) {
+      issues.push(
+        `超过一半的事实没有填 span：${emptySpan
+          .slice(0, 6)
+          .map((item) => item.label)
+          .join("、")}。本模式要求先选编号片段（如 "S12"）再从片段里复制 evidence。`,
+      );
+    }
+  }
+
   return issues;
 }
 
@@ -225,6 +269,10 @@ export type ExtractionResult = {
 /**
  * 难点 1 的完整实现：抽取 → 服务端回原文做逐字定位 → 定位率不够就带着「错在哪 + 原文怎么写的」重抽。
  *
+ * 「span 先行」：默认先把正文切成编号片段，让模型做「选片段 + 复制」而不是「读一遍自己写」。
+ * 这是把 verbatim-rag 的思路前移到生成端 —— 先锁定 span，evidence 才有可能是逐字的。
+ * 设置 EXTRACT_SPAN_MODE=off 可退回「直接给整篇正文」的旧行为。
+ *
  * 注意这里不做任何故事化，输出只有事实。
  */
 export async function extractFacts(article: Article): Promise<ExtractionResult> {
@@ -232,8 +280,34 @@ export async function extractFacts(article: Article): Promise<ExtractionResult> 
   const maxRounds = appConfig.extract.maxRounds;
   const warnings: string[] = [];
 
+  // span 先行模式：切片段。片段太少（正文很短）或编号盖不全正文（正文过长）时退回普通模式，
+  // 否则模型会看不到被截断的那部分原文，反而漏抽事实。
+  const spans: ArticleSpan[] = appConfig.extract.spanMode
+    ? buildArticleSpans(article.content)
+    : [];
+  const spanCoverage =
+    article.content.length > 0
+      ? spans.reduce((sum, span) => sum + span.text.length, 0) / article.content.length
+      : 0;
+  const useSpans = spans.length >= 3 && spanCoverage >= 0.9;
+  const spanText = useSpans ? renderSpans(spans) : undefined;
+  const spanIds = new Set(spans.map((span) => span.id.toUpperCase()));
+  if (appConfig.extract.spanMode && !useSpans) {
+    warnings.push(
+      spans.length < 3
+        ? "正文太短，未启用 span 先行模式，已按整篇正文抽取。"
+        : "正文过长，编号片段无法覆盖全文，已退回整篇正文抽取（避免后半段漏抽）。",
+    );
+  }
+
   /** 保留「定位率最高」的一轮，而不是最后一轮：重抽有可能越抽越差 */
-  let best: { facts: ExtractedFacts; unverified: string[]; coverage: number } | null = null;
+  let best: {
+    facts: ExtractedFacts;
+    unverified: string[];
+    coverage: number;
+    spanFilled: number;
+    spanTotal: number;
+  } | null = null;
   let attemptsTotal = 0;
   let rounds = 0;
   let provider = "";
@@ -248,19 +322,24 @@ export async function extractFacts(article: Article): Promise<ExtractionResult> 
       schemaName: "FactDraft",
       schema: FactDraftSchema,
       jsonSchema: EXTRACT_FACTS_JSON_SCHEMA,
-      systemPrompt: buildFactExtractionSystemPrompt(),
+      systemPrompt: buildFactExtractionSystemPrompt({ spanMode: useSpans }),
       userPrompt:
         round === 1
-          ? buildFactExtractionUserPrompt({ title: article.title, content: article.content })
+          ? buildFactExtractionUserPrompt({
+              title: article.title,
+              content: article.content,
+              spanText,
+            })
           : buildFactExtractionRetryPrompt({
               title: article.title,
               content: article.content,
               unverified: lastUnverified,
               previous: previousRaw,
+              spanText,
             }),
       // 抽取要稳定，不要创意
       temperature: 0.1,
-      validate: validateDraft,
+      validate: (draft) => validateDraft(draft, useSpans ? spanIds : undefined),
     });
 
     attemptsTotal += result.attempts;
@@ -268,16 +347,25 @@ export async function extractFacts(article: Article): Promise<ExtractionResult> 
     model = result.model;
     previousRaw = result.raw.slice(0, 2500);
 
-    const verified = verifyDraft(result.data, article.content);
+    const verified = verifyDraft(result.data, article.content, { spans });
     const coverage = verified.facts.grounding.coverage;
     lastUnverified = verified.unverifiedEvidence;
+
+    const spanItems = collectEvidence(result.data);
+    const spanFilled = spanItems.filter((item) => item.span.trim()).length;
 
     const better =
       !best ||
       coverage > best.coverage ||
       (coverage === best.coverage && lastUnverified.length < best.unverified.length);
     if (better) {
-      best = { facts: verified.facts, unverified: lastUnverified, coverage };
+      best = {
+        facts: verified.facts,
+        unverified: lastUnverified,
+        coverage,
+        spanFilled,
+        spanTotal: spanItems.length,
+      };
     }
 
     if (coverage >= appConfig.extract.acceptCoverage) break;
@@ -304,6 +392,11 @@ export async function extractFacts(article: Article): Promise<ExtractionResult> 
       `多轮抽取后证据定位率仍只有 ${Math.round(best.coverage * 100)}%（目标 ${Math.round(
         accept * 100,
       )}%）。已保留定位率最高的一轮；${unverifiedCount} 条未定位事实会标黄，并在生成阶段被排除。`,
+    );
+  }
+  if (useSpans && best.spanTotal > 0 && best.spanFilled * 2 < best.spanTotal) {
+    warnings.push(
+      `模型没有完全遵守 span 先行：${best.spanFilled}/${best.spanTotal} 条事实标注了片段编号，其余只能靠 evidence 全文对齐。`,
     );
   }
 

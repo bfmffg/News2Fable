@@ -3,20 +3,23 @@ import type { ExtractedFacts, FactDraft } from "@/lib/types";
 /**
  * 难点 1「事实抽取的准确性与稳定性」的第二道防线 —— 逐字片段（verbatim span）对齐。
  *
- * 提示词只能「要求」模型只抄原文，但模型仍会顺手改写、拼接或补全。
- * 早期版本用 bigram 覆盖率判断 evidence 是否可信，问题是：
+ * 这里是「span 先行」的执行端：模型先锁定原文片段（S12），再从片段里复制 evidence，
+ * 服务端只认「能不能在原文里对齐出连续区间」，不认模型的自我声明。
+ *
+ * 早期版本用 bigram 覆盖率判断 evidence，问题是：
  *   - 只要用词相近就算过，「把两句话合成一句」也能拿到 0.85；
  *   - 只给出一个比例，说不清「错在哪」，重抽时模型仍然不知道该怎么改。
  *
- * 现在改成 span 对齐（参考 verbatim-rag / Evidence-Grounded-RAG 的做法）：
+ * 现在的判定链：
  *   1. 把正文归一化（NFKC + 去标点/空白），同时保留「归一化下标 → 原文下标」的映射；
  *   2. evidence 先在归一化正文里找逐字命中（exact）；
  *   3. 找不到就用 4-gram 锚点定位候选起点，在候选窗口上做有界编辑距离对齐（aligned）：
- *      允许少量标点/空格/错别字（≤8% 且不超过 6 个编辑），但不接受改写；
- *   4. 仍然不过就判 unverified，并把「原文最接近的片段」一起带出去 ——
+ *      允许少量标点/空格/错别字，阈值由 AlignmentTolerance 控制（高保真更严）；
+ *   4. 放宽档位下再补一条「语序微调」通道（reordered）：窗口内 bigram 乱序重合率够高也算同一表述；
+ *   5. 仍然不过就判 unverified，并把「原文最接近的片段」一起带出去 ——
  *      这既让界面能解释，也让重抽提示词能直接告诉模型「原文其实这么写」。
  *
- * 归一化坐标 → 原文坐标的映射还让「数字是否出现在证据语境里」可以精确判断，
+ * 归一化坐标 → 原文坐标的映射还让「数字是否出现在证据附近」可以精确判断，
  * 而不是像以前那样「数字只要在全文出现过就算」。
  */
 
@@ -27,10 +30,8 @@ const PLACEHOLDER = /(……|\.\.\.|原文未|未提及|无明确|不详|此处�
 const MIN_QUOTE = 4;
 /** 短于该长度的引文不做模糊对齐，避免误判。 */
 const STRICT_QUOTE = 8;
-/** 对齐允许的最大编辑比例（相对引文长度）。 */
-const ALIGN_TOLERANCE = 0.08;
-/** 对齐允许的绝对编辑数上限，防止长引文容忍过度改写。 */
-const ALIGN_MAX_EDITS = 6;
+/** 数字必须出现在证据区间前后多少字以内，才算「在对应位置附近」。 */
+const NUMBER_NEAR_RADIUS = 20;
 
 /* ------------------------------------------------------------------ *
  * 归一化 + 下标映射
@@ -79,6 +80,187 @@ function snippetOf(index: ArticleIndex, start: number, end: number, pad = 8): st
   const b = Math.min(index.raw.length, last + 1 + pad);
   const text = index.raw.slice(a, b).replace(/\s+/g, " ").trim();
   return `${a > 0 ? "…" : ""}${text}${b < index.raw.length ? "…" : ""}`;
+}
+
+/* ------------------------------------------------------------------ *
+ * 候选 span（「span 先行」的输入侧）
+ * ------------------------------------------------------------------ */
+
+/**
+ * 原文被切成可编号的候选片段。抽取阶段把编号片段喂给模型，
+ * 模型只需要「选一个片段 + 从里面复制」，而不是一边读一边自己组织语言。
+ */
+export type ArticleSpan = {
+  /** S1、S2… */
+  id: string;
+  /** 片段原文（含标点，保证复制出来就是逐字） */
+  text: string;
+  /** 原文下标 */
+  start: number;
+  end: number;
+};
+
+const SPAN_MAX_CHARS = 140;
+const SPAN_MIN_CHARS = 8;
+
+/**
+ * 把正文切成句子级候选片段：先按句末标点切，太短的并进上一条，
+ * 太长的再按逗号切开。这样每个片段都短到可以整段复制，又保留完整语义。
+ */
+export function buildArticleSpans(content: string, maxSpans = 160): ArticleSpan[] {
+  const sentences: { text: string; start: number }[] = [];
+  const pattern = /[^。！？!?；;\n]+[。！？!?；;]?/g;
+  let matched: RegExpExecArray | null;
+  while ((matched = pattern.exec(content)) !== null) {
+    const raw = matched[0];
+    const text = raw.trim();
+    if (!text) continue;
+    const leading = raw.length - raw.trimStart().length;
+    sentences.push({ text, start: matched.index + leading });
+  }
+
+  const merged: { text: string; start: number }[] = [];
+  for (const item of sentences) {
+    const last = merged[merged.length - 1];
+    if (last && (last.text.length < SPAN_MIN_CHARS || item.text.length < SPAN_MIN_CHARS)) {
+      const end = item.start + item.text.length;
+      last.text = content.slice(last.start, end).trim();
+      continue;
+    }
+    merged.push({ ...item });
+  }
+
+  const split: { text: string; start: number }[] = [];
+  for (const item of merged) {
+    if (item.text.length <= SPAN_MAX_CHARS) {
+      split.push(item);
+      continue;
+    }
+    let cursor = 0;
+    while (cursor < item.text.length) {
+      const window = item.text.slice(cursor, cursor + 80);
+      let cut = cursor + window.length;
+      if (cut < item.text.length) {
+        const lastBreak = Math.max(
+          window.lastIndexOf("，"),
+          window.lastIndexOf("、"),
+          window.lastIndexOf(","),
+        );
+        if (lastBreak >= 20) cut = cursor + lastBreak + 1;
+      }
+      const piece = item.text.slice(cursor, cut);
+      const text = piece.trim();
+      if (text) {
+        split.push({ text, start: item.start + cursor + (piece.length - piece.trimStart().length) });
+      }
+      cursor = cut;
+    }
+  }
+
+  return split.slice(0, maxSpans).map((item, position) => ({
+    id: `S${position + 1}`,
+    text: item.text,
+    start: item.start,
+    end: item.start + item.text.length,
+  }));
+}
+
+/** 把候选片段渲染成提示词里的编号列表。 */
+export function renderSpans(spans: ArticleSpan[]): string {
+  return spans.map((span) => `[${span.id}] ${span.text}`).join("\n");
+}
+
+/** 归一化区间落在哪个候选片段里（用于核对模型标注的 span 是否属实）。 */
+export function spanOfRange(
+  index: ArticleIndex,
+  spans: ArticleSpan[],
+  range: [number, number] | undefined,
+): ArticleSpan | null {
+  if (!range) return null;
+  const rawStart = index.map[range[0]];
+  if (rawStart === undefined) return null;
+  return spans.find((span) => rawStart >= span.start && rawStart < span.end) ?? null;
+}
+
+/* ------------------------------------------------------------------ *
+ * 容忍度：同一套对齐算法，按保真度换阈值
+ * ------------------------------------------------------------------ */
+
+/**
+ * 对齐容忍度。抽取阶段一律用 strict（证据必须是逐字）；
+ * 生成阶段按 fidelity 放宽，用来判断「原文关键短语有没有被保留」。
+ */
+export type AlignmentTolerance = {
+  label: "strict" | "balanced" | "loose";
+  /** 有界编辑距离通道的相似度下限 */
+  minSimilarity: number;
+  /** 允许的编辑比例（相对引文长度） */
+  maxEditRatio: number;
+  /** 允许的绝对编辑数上限，防止长引文容忍过度改写 */
+  maxEdits: number;
+  /** 是否允许「语序微调」通道 */
+  allowReorder: boolean;
+  /** 语序微调通道要求的窗口内 bigram 乱序重合率 */
+  minReorderRecall: number;
+};
+
+/** 抽取阶段默认：允许错别字/标点差异，不接受改写，也不接受语序调整。 */
+export const STRICT_TOLERANCE: AlignmentTolerance = {
+  label: "strict",
+  minSimilarity: 0.93,
+  maxEditRatio: 0.06,
+  maxEdits: 3,
+  allowReorder: false,
+  minReorderRecall: 1,
+};
+
+/**
+ * 按保真度给容忍度：高保真只接受逐字（连语序都不放宽），
+ * 低保真允许语序调整与少量改写，用于判断「关键表述有没有以某种形式出现」。
+ *
+ * 注意：抽取阶段永远用 STRICT —— 证据必须是逐字的，和保真度无关。
+ * 这里的梯度只作用于「生成后判断原文表述被保留了多少」。
+ */
+export function toleranceForFidelity(fidelity: number): AlignmentTolerance {
+  if (fidelity >= 90) {
+    return {
+      label: "strict",
+      minSimilarity: 0.95,
+      maxEditRatio: 0.04,
+      maxEdits: 2,
+      allowReorder: false,
+      minReorderRecall: 1,
+    };
+  }
+  if (fidelity >= 80) {
+    return {
+      label: "strict",
+      minSimilarity: 0.93,
+      maxEditRatio: 0.06,
+      maxEdits: 3,
+      // 允许语序微调，但要求内容几乎完全一致（bigram 乱序重合率 0.9）
+      allowReorder: true,
+      minReorderRecall: 0.9,
+    };
+  }
+  if (fidelity >= 50) {
+    return {
+      label: "balanced",
+      minSimilarity: 0.9,
+      maxEditRatio: 0.08,
+      maxEdits: 6,
+      allowReorder: true,
+      minReorderRecall: 0.85,
+    };
+  }
+  return {
+    label: "loose",
+    minSimilarity: 0.85,
+    maxEditRatio: 0.12,
+    maxEdits: 8,
+    allowReorder: true,
+    minReorderRecall: 0.78,
+  };
 }
 
 /* ------------------------------------------------------------------ *
@@ -208,8 +390,8 @@ function closestHint(norm: string, needle: string): { start: number; length: num
 
 export type EvidenceMatch = {
   verified: boolean;
-  /** exact=逐字命中；aligned=允许微小差异的窗口对齐；none=定位不到 */
-  method: "exact" | "aligned" | "none";
+  /** exact=逐字命中；aligned=有界编辑距离对齐；reordered=语序微调；none=定位不到 */
+  method: "exact" | "aligned" | "reordered" | "none";
   similarity: number;
   /** 归一化坐标 [start, end) */
   span?: [number, number];
@@ -221,7 +403,94 @@ export type EvidenceMatch = {
   weak: boolean;
 };
 
-export function locateEvidence(index: ArticleIndex, evidence: string): EvidenceMatch {
+type AlignmentVerdict = {
+  verified: boolean;
+  method: "aligned" | "reordered" | "none";
+  similarity: number;
+  edits: number;
+  alignment: Alignment | null;
+};
+
+/**
+ * 两条通道合一的判定：
+ *   ① 有界编辑距离（语序不变，允许错别字/标点差异）；
+ *   ② 语序微调（同一批词换了顺序，编辑距离难看但 bigram 重合率高）。
+ * 抽取阶段用 STRICT（只开①），生成阶段按 fidelity 决定是否开②。
+ */
+function evaluateAlignment(
+  norm: string,
+  needle: string,
+  tolerance: AlignmentTolerance,
+): AlignmentVerdict {
+  const alignment = alignEvidence(norm, needle);
+  if (!alignment) {
+    return { verified: false, method: "none", similarity: 0, edits: 0, alignment: null };
+  }
+
+  const allowedEdits = Math.min(
+    tolerance.maxEdits,
+    Math.max(1, Math.floor(needle.length * tolerance.maxEditRatio)),
+  );
+  if (alignment.distance <= allowedEdits && alignment.similarity >= tolerance.minSimilarity) {
+    return {
+      verified: true,
+      method: "aligned",
+      similarity: alignment.similarity,
+      edits: alignment.distance,
+      alignment,
+    };
+  }
+
+  if (tolerance.allowReorder) {
+    // 语序微调：同一批词换了顺序时，编辑距离会很难看（跨块的 bigram 全断了），
+    // 所以在锚点附近开一个更宽的窗口，用「bigram 乱序重合率」再判一次。
+    const base = alignment.start;
+    const step = Math.max(1, Math.floor(needle.length * 0.3));
+    const starts = [
+      base,
+      Math.max(0, base - step),
+      Math.max(0, base - step * 2),
+      Math.max(0, base - needle.length),
+    ];
+    const lengths = [
+      needle.length,
+      Math.ceil(needle.length * 1.3),
+      Math.ceil(needle.length * 1.7),
+      Math.ceil(needle.length * 2.1),
+    ];
+    let recall = 0;
+    for (const start of new Set(starts)) {
+      for (const length of lengths) {
+        const end = Math.min(norm.length, start + length);
+        if (end - start < MIN_QUOTE) continue;
+        recall = Math.max(recall, coverageRatio(norm.slice(start, end), needle));
+      }
+    }
+    if (recall >= tolerance.minReorderRecall) {
+      return {
+        verified: true,
+        method: "reordered",
+        similarity: recall,
+        edits: alignment.distance,
+        alignment,
+      };
+    }
+  }
+
+  return {
+    verified: false,
+    method: "none",
+    similarity: Math.max(0, Math.min(1, alignment.similarity)),
+    edits: alignment.distance,
+    alignment,
+  };
+}
+
+export function locateEvidence(
+  index: ArticleIndex,
+  evidence: string,
+  tolerance: AlignmentTolerance = STRICT_TOLERANCE,
+): EvidenceMatch {
   const raw = evidence.trim();
   const base: EvidenceMatch = {
     verified: false,
@@ -252,7 +521,8 @@ export function locateEvidence(index: ArticleIndex, evidence: string): EvidenceM
   // 短引文不做模糊对齐：四个字以内的改写和原文几乎无法区分
   if (needle.length < STRICT_QUOTE) return { ...base, weak };
 
-  const alignment = alignEvidence(index.norm, needle);
+  const verdict = evaluateAlignment(index.norm, needle, tolerance);
+  const alignment = verdict.alignment;
   if (!alignment) {
     const hint = closestHint(index.norm, needle);
     return {
@@ -262,21 +532,36 @@ export function locateEvidence(index: ArticleIndex, evidence: string): EvidenceM
     };
   }
 
-  const closest = snippetOf(index, alignment.start, alignment.start + alignment.length);
-  const allowedEdits = Math.min(
-    ALIGN_MAX_EDITS,
-    Math.max(1, Math.floor(needle.length * ALIGN_TOLERANCE)),
-  );
-  const verified = alignment.distance <= allowedEdits && alignment.similarity >= 0.9;
-
   return {
-    verified,
-    method: verified ? "aligned" : "none",
-    similarity: Math.max(0, Math.min(1, alignment.similarity)),
-    edits: alignment.distance,
+    verified: verdict.verified,
+    method: verdict.verified ? verdict.method : "none",
+    similarity: verdict.similarity,
+    edits: verdict.edits,
     weak,
     span: [alignment.start, alignment.start + alignment.length],
-    closest,
+    closest: snippetOf(index, alignment.start, alignment.start + alignment.length),
+  };
+}
+
+/**
+ * 判断一段文字（例如故事正文）里是否用上了某个原文短语。
+ * 与 locateEvidence 共用同一套容忍度，避免「抽取严、生成松」两套标准。
+ */
+export function phraseUsage(
+  text: string,
+  phrase: string,
+  tolerance: AlignmentTolerance,
+): { used: boolean; similarity: number; method: "exact" | "aligned" | "reordered" | "none" } {
+  const norm = normalizeForMatch(text);
+  const needle = normalizeForMatch(phrase);
+  if (!needle) return { used: false, similarity: 0, method: "none" };
+  if (norm.includes(needle)) return { used: true, similarity: 1, method: "exact" };
+  if (needle.length < STRICT_QUOTE) return { used: false, similarity: 0, method: "none" };
+  const verdict = evaluateAlignment(norm, needle, tolerance);
+  return {
+    used: verdict.verified,
+    similarity: verdict.similarity,
+    method: verdict.verified ? verdict.method : "none",
   };
 }
 
@@ -364,6 +649,30 @@ export function numberGrounded(index: ArticleIndex, value: string, unit = ""): b
   return numberForms(value, unit).some((form) => form && index.norm.includes(form));
 }
 
+/**
+ * 「span 先行」的数字约束：数字必须出现在证据对齐区间的前后 NUMBER_NEAR_RADIUS 字以内。
+ *
+ * 只看全文出现过是不够的 —— 那样模型可以把「300 万元」从别的段落搬过来。
+ * 但也不能只要求「证据里必须含数字」：原文常写成「改造经费来自市财政拨款 300 万元」，
+ * 而模型只引了前半句。用「区间邻域」兼顾两者。
+ */
+export function numberNearSpan(
+  index: ArticleIndex,
+  value: string,
+  unit: string,
+  span: [number, number] | undefined,
+  radius = NUMBER_NEAR_RADIUS,
+): boolean {
+  const forms = numberForms(value, unit);
+  if (forms.length === 0) return false;
+  if (!span) return numberGrounded(index, value, unit);
+
+  const from = Math.max(0, span[0] - radius);
+  const to = Math.min(index.norm.length, span[1] + radius);
+  const window = index.norm.slice(from, to);
+  return forms.some((form) => form && window.includes(form));
+}
+
 /* ------------------------------------------------------------------ *
  * 草稿校验
  * ------------------------------------------------------------------ */
@@ -403,13 +712,37 @@ const CATEGORY_LABELS: Record<string, string> = {
   disputes: "争议",
 };
 
-export function verifyDraft(draft: FactDraft, articleContent: string): VerifyResult {
+export type VerifyOptions = {
+  /** 候选 span 列表（span 先行模式）。不传则按需从正文切分。 */
+  spans?: ArticleSpan[];
+  /** 对齐容忍度；抽取阶段固定 STRICT，生成阶段按 fidelity 放宽。 */
+  tolerance?: AlignmentTolerance;
+};
+
+export function verifyDraft(
+  draft: FactDraft,
+  articleContent: string,
+  options: VerifyOptions = {},
+): VerifyResult {
   const index = buildArticleIndex(articleContent);
+  const tolerance = options.tolerance ?? STRICT_TOLERANCE;
   const unverified: string[] = [];
   const dropped: string[] = [];
   const warnings: string[] = [];
+  const spanMismatches: string[] = [];
   const byCategory: Record<string, { total: number; verified: number }> = {};
   const stats = { total: 0, verified: 0 };
+
+  // 只有模型确实标了 span 才建索引，避免无谓开销
+  const declaresSpan = [
+    ...draft.entities,
+    ...draft.timeline,
+    ...draft.numbers,
+    ...draft.causal_links,
+    ...draft.disputes,
+  ].some((item) => (item.span ?? "").trim().length > 0);
+  const spans = options.spans ?? (declaresSpan ? buildArticleSpans(articleContent) : []);
+  const spanById = new Map(spans.map((span) => [span.id.toUpperCase(), span]));
 
   const begin = (category: string) => {
     stats.total += 1;
@@ -428,18 +761,44 @@ export function verifyDraft(draft: FactDraft, articleContent: string): VerifyRes
     return norm.length > 0 && index.norm.includes(norm);
   };
 
+  /**
+   * 核对模型标注的 span：null=没标或编号无效（忽略），true=证据确实落在该片段，
+   * false=标错了位置（证据在原文别处，仍然算通过，但要让用户知道标注不可信）。
+   */
+  const spanCheck = (spanId: string, match: EvidenceMatch): boolean | null => {
+    const declared = spanById.get((spanId ?? "").trim().toUpperCase());
+    if (!declared || !match.span) return null;
+    const actual = spanOfRange(index, spans, match.span);
+    return actual ? actual.id === declared.id : null;
+  };
+
+  /** 定位失败时补一句「你标的那段原文其实这么写」，这是重抽能不能改对的关键。 */
+  const spanHint = (spanId: string): string => {
+    const span = spanById.get((spanId ?? "").trim().toUpperCase());
+    return span
+      ? `；你标注的 [${span.id}] 原文是「${span.text.slice(0, 60)}」，请直接从里面复制连续字符`
+      : "";
+  };
+
+  const noteSpan = (label: string, spanId: string, match: EvidenceMatch) => {
+    if (spanCheck(spanId, match) === false) spanMismatches.push(label);
+  };
+
   const entities = dedupeBy(draft.entities, (item) => normalizeForMatch(item.name)).map(
     (item, position) => {
       const name = item.name.trim();
       const bucket = begin("entities");
-      const match = locateEvidence(index, item.evidence);
+      const match = locateEvidence(index, item.evidence, tolerance);
       const groundedName = nameGrounded(name);
       const verified = match.verified && groundedName;
 
       if (verified) {
         pass(bucket);
+        noteSpan(`实体「${name}」`, item.span, match);
       } else if (!match.verified) {
-        unverified.push(`实体「${name}」：${explainMiss(match, item.evidence)}`);
+        unverified.push(
+          `实体「${name}」：${explainMiss(match, item.evidence)}${spanHint(item.span)}`,
+        );
       } else {
         unverified.push(
           `实体「${name}」：evidence 能在原文定位，但名称本身在原文中找不到，疑似改写或杜撰名称`,
@@ -461,9 +820,15 @@ export function verifyDraft(draft: FactDraft, articleContent: string): VerifyRes
     (item, position) => {
       const label = item.event.trim().slice(0, 24);
       const bucket = begin("timeline");
-      const match = locateEvidence(index, item.evidence);
-      if (match.verified) pass(bucket);
-      else unverified.push(`时间线「${label}」：${explainMiss(match, item.evidence)}`);
+      const match = locateEvidence(index, item.evidence, tolerance);
+      if (match.verified) {
+        pass(bucket);
+        noteSpan(`时间线「${label}」`, item.span, match);
+      } else {
+        unverified.push(
+          `时间线「${label}」：${explainMiss(match, item.evidence)}${spanHint(item.span)}`,
+        );
+      }
 
       // 时间本身不在原文里属于「时间幻觉」，但事件本身有证据时不因此判死
       const time = item.time.trim();
@@ -491,27 +856,27 @@ export function verifyDraft(draft: FactDraft, articleContent: string): VerifyRes
     .map((item, position) => {
       const label = `${item.value}${item.unit}`.trim();
       const bucket = begin("numbers");
-      const match = locateEvidence(index, item.evidence);
+      const match = locateEvidence(index, item.evidence, tolerance);
       const grounded = numberGrounded(index, item.value, item.unit);
-      const inEvidence = numberForms(item.value, item.unit).some((form) =>
-        normalizeForMatch(item.evidence).includes(form),
-      );
 
       if (!grounded) {
         dropped.push(`数字「${label}」在原文中找不到对应数字，已剔除（防止幻觉数字进入故事）。`);
         return null;
       }
 
-      const verified = match.verified && inEvidence;
+      // span 先行的关键约束：数字要出现在证据区间附近，而不是「全文某处出现过」
+      const nearSpan = numberNearSpan(index, item.value, item.unit, match.span);
+      const verified = match.verified && nearSpan;
       if (verified) {
         pass(bucket);
+        noteSpan(`数字「${label}」`, item.span, match);
       } else if (!match.verified) {
         unverified.push(
-          `数字「${label}」：${explainMiss(match, item.evidence)}（数字本身在原文存在，但证据语境对不上）`,
+          `数字「${label}」：${explainMiss(match, item.evidence)}${spanHint(item.span)}（数字本身在原文存在，但证据语境对不上）`,
         );
       } else {
         unverified.push(
-          `数字「${label}」：引文能定位，但引文里没有这个数字，说明数字被挪到了别的语境`,
+          `数字「${label}」：引文能定位，但引文前后 ${NUMBER_NEAR_RADIUS} 字内没有这个数字，说明数字被挪到了别的语境`,
         );
       }
 
@@ -528,15 +893,14 @@ export function verifyDraft(draft: FactDraft, articleContent: string): VerifyRes
 
   const causal_links = draft.causal_links.map((item, position) => {
     const bucket = begin("causal_links");
-    const match = locateEvidence(index, item.evidence);
-    if (match.verified) pass(bucket);
-    else
-      unverified.push(
-        `因果「${item.cause.trim().slice(0, 20)} → ${item.effect.trim().slice(0, 20)}」：${explainMiss(
-          match,
-          item.evidence,
-        )}`,
-      );
+    const match = locateEvidence(index, item.evidence, tolerance);
+    const label = `因果「${item.cause.trim().slice(0, 20)} → ${item.effect.trim().slice(0, 20)}」`;
+    if (match.verified) {
+      pass(bucket);
+      noteSpan(label, item.span, match);
+    } else {
+      unverified.push(`${label}：${explainMiss(match, item.evidence)}${spanHint(item.span)}`);
+    }
     return {
       id: `c${position + 1}`,
       cause: item.cause.trim(),
@@ -549,11 +913,13 @@ export function verifyDraft(draft: FactDraft, articleContent: string): VerifyRes
   const disputes = draft.disputes.map((item, position) => {
     const topic = item.topic.trim();
     const bucket = begin("disputes");
-    const match = locateEvidence(index, item.evidence);
+    const match = locateEvidence(index, item.evidence, tolerance);
     const positions = item.positions.map((text) => text.trim()).filter(Boolean);
 
     // 立场要求是原文引述：定位不到就说明模型在替某一方「编台词」
-    const ungroundedPositions = positions.filter((text) => !locateEvidence(index, text).verified);
+    const ungroundedPositions = positions.filter(
+      (text) => !locateEvidence(index, text, tolerance).verified,
+    );
     if (match.verified && ungroundedPositions.length > 0) {
       warnings.push(
         `争议「${topic.slice(0, 20)}」有 ${ungroundedPositions.length} 条立场引述在原文中定位不到，可能是模型改写的：${ungroundedPositions
@@ -563,8 +929,14 @@ export function verifyDraft(draft: FactDraft, articleContent: string): VerifyRes
       );
     }
 
-    if (match.verified) pass(bucket);
-    else unverified.push(`争议「${topic.slice(0, 20)}」：${explainMiss(match, item.evidence)}`);
+    if (match.verified) {
+      pass(bucket);
+      noteSpan(`争议「${topic.slice(0, 20)}」`, item.span, match);
+    } else {
+      unverified.push(
+        `争议「${topic.slice(0, 20)}」：${explainMiss(match, item.evidence)}${spanHint(item.span)}`,
+      );
+    }
 
     return {
       id: `d${position + 1}`,
@@ -589,6 +961,13 @@ export function verifyDraft(draft: FactDraft, articleContent: string): VerifyRes
   }
   if (dropped.length > 0) {
     warnings.push(`已剔除 ${dropped.length} 条原文中找不到对应数字的「数字事实」。`);
+  }
+  if (spanMismatches.length > 0) {
+    warnings.push(
+      `${spanMismatches.length} 条事实标注的 span 与实际证据位置不一致（${spanMismatches
+        .slice(0, 4)
+        .join("、")}）：证据本身能对齐，但说明模型没有真正「先锁定片段再复制」。`,
+    );
   }
 
   return {
@@ -670,4 +1049,71 @@ export function pickVerifiedFacts(facts: ExtractedFacts): TrustedFacts {
   };
 
   return { facts: trusted, notes };
+}
+
+/* ------------------------------------------------------------------ *
+ * 生成阶段的「必须保留的原文短语」（span 先行的输出侧）
+ * ------------------------------------------------------------------ */
+
+function cutAtBreak(text: string): string {
+  const lastBreak = Math.max(text.lastIndexOf("，"), text.lastIndexOf("、"), text.lastIndexOf("；"));
+  return lastBreak >= 8 ? text.slice(0, lastBreak + 1) : text;
+}
+
+/** 截短到适合朗读的长度；keep 指定必须留在短语里的片段（通常是数字）。 */
+function trimPhrase(text: string, max = 26, keep = ""): string {
+  const clean = text
+    .trim()
+    .replace(/^[，,、；;：:]+/, "")
+    .replace(/[，,、；;：:]+$/, "");
+  if (clean.length <= max) return clean;
+  const prefix = cutAtBreak(clean.slice(0, max));
+  if (!keep || normalizeForMatch(prefix).includes(keep)) return prefix;
+  const suffix = clean.slice(clean.length - max);
+  return normalizeForMatch(suffix).includes(keep) ? suffix : prefix;
+}
+
+/** 从证据里挑出包含该数字的那一小句（按标点切，保证仍是原文连续子串）。 */
+function clauseWithNumber(evidence: string, value: string, unit: string): {
+  clause: string;
+  form: string;
+} {
+  const forms = numberForms(value, unit).filter(Boolean);
+  const parts = evidence.split(/(?<=[，,、；;])/);
+  const hit = parts.find((part) =>
+    forms.some((form) => normalizeForMatch(part).includes(form)),
+  );
+  const clause = (hit ?? evidence).trim();
+  const form = forms.find((item) => normalizeForMatch(clause).includes(item)) ?? "";
+  return { clause, form };
+}
+
+/**
+ * 挑出「必须原样出现在故事里」的原文关键短语（高保真生成用）。
+ *
+ * 只取 verified 的事实，且短语本身就是原文的连续子串（截断也只在标点处或尾部截），
+ * 所以要求故事里出现它是合理的 —— 不会逼模型编造原文没有的说法。
+ */
+export function pickKeyPhrases(facts: ExtractedFacts, limit = 10): string[] {
+  const out: string[] = [];
+  const push = (text: string, keep = "") => {
+    const phrase = trimPhrase(text, 26, keep);
+    if (phrase.length < 6) return;
+    if (out.some((item) => item.includes(phrase) || phrase.includes(item))) return;
+    out.push(phrase);
+  };
+
+  for (const item of facts.numbers) {
+    if (!item.verified) continue;
+    const { clause, form } = clauseWithNumber(item.evidence, item.value, item.unit);
+    push(clause, form);
+  }
+  for (const item of facts.timeline) {
+    if (item.verified) push(item.evidence);
+  }
+  for (const item of facts.causal_links) {
+    if (item.verified) push(item.evidence);
+  }
+
+  return out.slice(0, limit);
 }

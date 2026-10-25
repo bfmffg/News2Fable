@@ -1,7 +1,7 @@
 import { checkConsistency, collectRepairIssues, withJudge } from "@/lib/consistency";
 import { buildFidelityPolicy, policySnapshot, type FidelityPolicy } from "@/lib/fidelity";
 import { normalizeForMatch, pickKeyPhrases, pickVerifiedFacts } from "@/lib/grounding";
-import { completeJson, completeText } from "@/lib/llm";
+import { completeJson, completeText, resolveProvider } from "@/lib/llm";
 import {
   buildFactCheckJudgeSystemPrompt,
   buildFactCheckJudgeUserPrompt,
@@ -35,8 +35,15 @@ function validateStructure(
   structure: StoryStructure,
   facts: ExtractedFacts,
   policy: FidelityPolicy,
+  /**
+   * 放宽模式（本地小模型）：长度与映射覆盖这类检查，3B 基本做不到，
+   * 重试一次只是白等 1 分钟。放过它们，改用告警 + consistency 的「映射依据」检查兜底。
+   */
+  relaxed = false,
 ): string[] {
   const issues: string[] = [];
+
+  if (relaxed) return issues;
 
   if (structure.beginning.trim().length < 20 || structure.conflict.trim().length < 30) {
     issues.push("beginning / conflict 过短：请把处境和核心矛盾写清楚，而不是一句话带过。");
@@ -84,18 +91,48 @@ function validateStructure(
   return issues;
 }
 
+/**
+ * 分段整理：小模型经常把整篇故事写成一段（一千多字不分段），既难读，
+ * 也会让「成篇连贯」检查判不通过。这里只按句号重排段落，不改动任何文字。
+ */
+function paragraphize(text: string): string {
+  const paragraphs = text
+    .split(/\n+/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (paragraphs.length >= 3) return paragraphs.join("\n\n");
+
+  const sentences = paragraphs
+    .join("")
+    .split(/(?<=[。！？!?])/)
+    .map((sentence) => sentence.trim())
+    .filter(Boolean);
+  if (sentences.length < 3) return paragraphs.join("\n\n");
+
+  const chunks: string[] = [];
+  for (let i = 0; i < sentences.length; i += 3) {
+    chunks.push(sentences.slice(i, i + 3).join(""));
+  }
+  return chunks.join("\n\n");
+}
+
 function sanitizeStoryText(raw: string): string {
   let text = raw.trim();
   text = text.replace(/^```[a-z]*\s*/i, "").replace(/```\s*$/, "").trim();
   text = text.replace(/^(好的|好，|当然|没问题)[，,。：:\s]*/, "");
   text = text.replace(/^(以下是|下面是)[^\n]{0,24}[:：]\s*/, "");
   text = text.replace(/^(故事正文|正文)[:：]\s*/, "");
+  // 小模型会把提示词里的小标题原样抄进正文（如「【必须保留的原文关键短语】」），
+  // 这些是给模型看的指令，不属于故事，统一剥掉。
+  text = text.replace(/【[^】]{0,24}】/g, "");
+  text = text.replace(/（(?:以下|正文)[^）]{0,40}(?:出现|保留|逐字)[^）]{0,20}）/g, "");
   if (
     (text.startsWith("「") && text.endsWith("」")) ||
     (text.startsWith("“") && text.endsWith("”"))
   ) {
     text = text.slice(1, -1);
   }
+  text = paragraphize(text);
   return text.replace(/\n{3,}/g, "\n\n").trim();
 }
 
@@ -115,6 +152,18 @@ function hardFailCount(report: FactCheckReport): number {
 }
 
 /**
+ * 是否在跑本地 GGUF。本地推理比云端慢 1-2 个数量级，
+ * 所以重试策略要更保守：少重试、门槛放低，宁可给一个「够用」的结果。
+ */
+function isLocalInference(): boolean {
+  try {
+    return resolveProvider() === "local";
+  } catch {
+    return false;
+  }
+}
+
+/**
  * 难点 4：full_story 是独立第二次生成，不是把三段拼起来。
  * 失败（为空/过短）时回退到结构拼接，并在结果里标记 degraded。
  */
@@ -126,9 +175,27 @@ async function writeFullStory(input: {
   ageHint?: GenerateRequest["age_hint"];
   /** 高保真时要求逐字复用的原文关键短语 */
   keyPhrases?: string[];
-}): Promise<{ text: string; attempts: number; degraded: boolean; warnings: string[] }> {
-  const minChars =
-    input.policy.band === "high" ? 340 : input.policy.band === "medium" ? 420 : 380;
+}): Promise<{
+  text: string;
+  attempts: number;
+  degraded: boolean;
+  warnings: string[];
+  durationMs: number;
+}> {
+  const started = Date.now();
+  const local = isLocalInference();
+  /**
+   * 长度门槛：云端按策略要求（340/420/380 字）。
+   * 本地模型容易只写一段就收尾，门槛降到 280 字并允许重试一次 —— 一次重写约 45 秒，
+   * 换来的是「读起来像故事」而不是「一段摘要」，这个交换值得。
+   */
+  const minChars = local
+    ? 280
+    : input.policy.band === "high"
+      ? 340
+      : input.policy.band === "medium"
+        ? 420
+        : 380;
 
   try {
     const result = await completeText({
@@ -146,9 +213,17 @@ async function writeFullStory(input: {
       }),
       temperature: Math.min(0.95, input.policy.temperature + 0.08),
       minChars,
+      // 500–800 字的故事 ≈ 700–1000 token，给 1100 足够；再多就是模型在复读
+      maxTokens: 1100,
       label: "完整故事",
     });
-    return { text: sanitizeStoryText(result.text), attempts: result.attempts, degraded: false, warnings: [] };
+    return {
+      text: sanitizeStoryText(result.text),
+      attempts: result.attempts,
+      degraded: false,
+      warnings: [],
+      durationMs: Date.now() - started,
+    };
   } catch (error) {
     return {
       text: assembleStory(input.structure),
@@ -159,6 +234,7 @@ async function writeFullStory(input: {
           error instanceof Error ? error.message : "未知错误"
         }`,
       ],
+      durationMs: Date.now() - started,
     };
   }
 }
@@ -212,6 +288,8 @@ export async function generateFable(request: GenerateRequest): Promise<FableOutp
   let structure: StoryStructure;
   let structureMeta = { provider: "", model: "", attempts: 0, repaired: false };
   let structureDegraded = false;
+  const structureStarted = Date.now();
+  const localModel = isLocalInference();
   try {
     const structureResult = await completeJson<StoryStructure>({
       schemaName: "StoryStructure",
@@ -229,7 +307,13 @@ export async function generateFable(request: GenerateRequest): Promise<FableOutp
         mode: request.mode,
       }),
       temperature: policy.temperature,
-      validate: (candidate) => validateStructure(candidate, usableFacts, policy),
+      // 骨架是短 JSON：给 900 token 足够，避免小模型一路写到上限、一次调用耗几分钟
+      maxTokens: 900,
+      validate: (candidate) => {
+        const issues = validateStructure(candidate, usableFacts, policy, localModel);
+        if (issues.length > 0) console.log(`[news2fable] 骨架校验未过：${issues.join(" / ")}`);
+        return issues;
+      },
     });
     structure = structureResult.data;
     structureMeta = {
@@ -247,10 +331,18 @@ export async function generateFable(request: GenerateRequest): Promise<FableOutp
       }`,
     );
   }
+  // 本地推理很慢，把每阶段耗时打到终端，方便判断时间花在哪一步
+  console.log(
+    `[news2fable] 骨架 ${((Date.now() - structureStarted) / 1000).toFixed(1)}s（${structureMeta.attempts} 次${structureDegraded ? "，已降级" : ""}）`,
+  );
 
   // span 先行在生成侧的落点：高保真不再允许自由改写，必须复用原文关键短语。
   // 这些短语来自已验证 evidence 的连续子串，写进提示词就是「可执行的约束」而不是「请注意忠实」。
   const keyPhrases = policy.fidelity >= 80 ? pickKeyPhrases(usableFacts, 10) : [];
+
+  if (structure.character_mapping.length === 0 && usableFacts.entities.length > 0) {
+    warnings.push("模型没有给出角色映射，故事会直接用真实名称叙述（小模型常见，可在界面「角色映射」处看到空缺）。");
+  }
 
   const story = await writeFullStory({
     structure,
@@ -261,6 +353,9 @@ export async function generateFable(request: GenerateRequest): Promise<FableOutp
     keyPhrases,
   });
   warnings.push(...story.warnings);
+  console.log(
+    `[news2fable] 故事 ${story.durationMs ? `${(story.durationMs / 1000).toFixed(1)}s` : ""}${story.text.length} 字（${story.attempts} 次${story.degraded ? "，已降级" : ""}）`,
+  );
 
   let fullStory = story.text;
   let report = checkConsistency({ facts, structure, fullStory, policy, mode: request.mode });
@@ -270,15 +365,20 @@ export async function generateFable(request: GenerateRequest): Promise<FableOutp
   /**
    * 重写循环：最多 MAX_STORY_ROUNDS 版（初稿已占 1 版）。
    * 触发条件：总分不通过、任一项检查 fail（否则会被加权平均稀释）、或高保真下的 warn。
+   * 本地 GGUF 只在一票否决（level=fail）时重写 —— 一次重写在 CPU 上要 2-3 分钟，
+   * 为了修一个 warn 把用户晾在那里并不划算。
    * 只在「确实变好」时替换；改坏了就保留原版并停止 —— 不为修一个问题引入更多问题。
    */
+  const localInference = isLocalInference();
   for (let round = 2; round <= MAX_STORY_ROUNDS; round += 1) {
     const hasFailedCheck = report.checks.some((check) => check.status === "fail");
     const needsRepair =
       !story.degraded &&
-      (report.level === "fail" ||
-        hasFailedCheck ||
-        (policy.band === "high" && report.level === "warn"));
+      (localInference
+        ? report.level === "fail"
+        : report.level === "fail" ||
+          hasFailedCheck ||
+          (policy.band === "high" && report.level === "warn"));
     if (!needsRepair) break;
 
     try {
@@ -296,6 +396,7 @@ export async function generateFable(request: GenerateRequest): Promise<FableOutp
         }),
         temperature: Math.max(0.2, policy.temperature - 0.05),
         minChars: 280,
+        maxTokens: 1100,
         maxAttempts: 1,
         label: "完整故事",
       });

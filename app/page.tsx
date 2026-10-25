@@ -171,27 +171,28 @@ export default function HomePage() {
   const statusVariant = modelReady ? "default" : "outline";
 
   return (
-    <div className="mx-auto min-h-screen max-w-6xl px-4 py-8 sm:px-6 lg:px-8">
-      <header className="mb-8 flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
+    <div className="mx-auto min-h-screen max-w-[1400px] px-4 py-5 sm:px-6 lg:px-8">
+      <header className="mb-5 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div className="flex items-start gap-3">
-          <div className="mt-1 flex h-11 w-11 items-center justify-center rounded-2xl bg-moss text-white shadow-paper">
-            <BookMarked className="h-5 w-5" />
+          <div className="mt-0.5 flex h-9 w-9 items-center justify-center rounded-xl bg-moss text-white shadow-paper">
+            <BookMarked className="h-4 w-4" />
           </div>
           <div>
-            <p className="text-xs font-medium uppercase tracking-[0.22em] text-gold">News2Fable</p>
-            <h1 className="font-serif text-3xl text-ink sm:text-4xl">把新闻变成孩子也能听懂的故事</h1>
-            <p className="mt-2 max-w-2xl text-sm leading-6 text-ink-muted">
-              先抽出带原文证据的结构化事实，再按保真度写故事，最后做一次事实一致性核查。数字、因果、角色映射都可逐项核对。
+            <p className="text-[10px] font-medium uppercase tracking-[0.22em] text-gold">News2Fable</p>
+            <h1 className="font-serif text-xl text-ink sm:text-2xl">把新闻变成孩子也能听懂的故事</h1>
+            <p className="mt-1 max-w-2xl text-xs leading-5 text-ink-muted">
+              先抽出带原文证据的结构化事实，再按保真度写故事，最后做一次事实一致性核查。
             </p>
           </div>
         </div>
-        <Badge variant={statusVariant} className="w-fit">
+        <Badge variant={statusVariant} className="w-fit shrink-0 text-[11px]">
           {statusLabel}
           {status?.localModel.exists ? " · 已找到 GGUF" : " · 尚未放入模型"}
         </Badge>
       </header>
 
-      <div className="grid items-start gap-6 lg:grid-cols-[minmax(0,0.92fr)_minmax(0,1.08fr)]">
+      {/* 左栏固定宽度、右栏自适应：结果区能拿到更多横向空间，左栏也不至于被拉得过长 */}
+      <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,400px)_minmax(0,1fr)]">
         <InputPanel
           value={input}
           onChange={setInput}
@@ -210,7 +211,7 @@ export default function HomePage() {
         />
       </div>
 
-      <div className="mt-6">
+      <div className="mt-5">
         <HistoryPanel
           items={history}
           onRestore={(item) => {
@@ -233,7 +234,7 @@ export default function HomePage() {
         />
       </div>
 
-      <footer className="mt-10 border-t border-border/80 pt-5 text-xs leading-6 text-ink-muted">
+      <footer className="mt-8 border-t border-border/80 pt-4 text-[11px] leading-5 text-ink-muted">
         保真度只约束模型写作，不保证零幻觉。高保真适合讲解时事，低保真适合幽默包装。核查分数是机械比对结果，仍需人工判断。生成内容不能替代原始新闻，请以可信信源为准。
       </footer>
     </div>

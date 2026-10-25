@@ -101,6 +101,8 @@ export async function completeJson<T>(input: {
   userPrompt: string;
   temperature: number;
   maxAttempts?: number;
+  /** 单次生成的 token 上限；结构化输出一般不需要太长，本地模型可借此收尾 */
+  maxTokens?: number;
   validate?: (data: T) => string[];
 }): Promise<StructuredResult<T>> {
   const provider = getProvider();
@@ -126,6 +128,7 @@ export async function completeJson<T>(input: {
       temperature: attempt === 1 ? input.temperature : Math.min(input.temperature, 0.15),
       jsonSchema,
       jsonMode: true,
+      maxTokens: input.maxTokens,
     });
     lastRaw = result.text;
 

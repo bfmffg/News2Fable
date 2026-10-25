@@ -31,7 +31,7 @@ function percent(value: number): string {
  * 「span 先行」模式：把原文切成编号片段，模型先选片段再复制。
  * 好处是把「组织语言」这一步从抽取里彻底拿掉 —— 模型只需要做选择题 + 复制。
  */
-const SPAN_RULES = `【span 先行】原文按编号给出。每条事实先选片段编号写进 span（只填编号，如 "S12"，不要填原文；不确定就留 ""），再从该片段里连续复制 evidence；一个片段放不下就拆成两条。`;
+const SPAN_RULES = `【span 先行】原文按编号给出，编号只有 S1、S2… 一直到最后一个片段，不存在更大的编号。每条事实先选一个编号写进 span（只填编号本身，不要填原文，也不要自己编编号；不确定就留 ""），再从该片段里连续复制 evidence；一个片段放不下就拆成两条。`;
 
 /**
  * 本地模型友好版提示词：短句 + 一条正例 + 两条反例。
@@ -224,7 +224,11 @@ ${ANTI_SUMMARY_RULES.replace("{NAME}", name)}
 - resolution：结果，必须与事实结果一致
 - moral：一句寓意或今日提示，不得歪曲事实
 - character_mapping：见上方映射规则，至少覆盖 ${percent(policy.minMappingCoverage)} 的关键实体
-- age_suggestion：如"8–10岁"`;
+- age_suggestion：如"8–10岁"
+
+【长度】（写长会让本地模型慢很多，务必遵守）
+- title 12 字内；beginning / conflict / resolution 各 60–120 字；moral 一句，25 字内。
+- 不要在字段里写小标题、编号或解释，直接写内容。`;
 }
 
 export function buildStoryStructureUserPrompt(input: {
@@ -277,7 +281,7 @@ export function buildFullStorySystemPrompt(input: {
 1. 纯文本，不要 JSON、不要字段名、不要"以下是故事"。
 2. 不要逐段拼接骨架，也不要出现"开端：""冲突：""结局："。
 3. 第一句直接进场景（时间、地点、动作或声音）。
-4. 5–8 段，每段 3–6 句；段落之间要有因果推进。
+4. 5–8 段，每段 3–6 句；段落之间要有因果推进。全文 500–800 字，不要超过 900 字。
 5. 不得改动事实：人物关系、冲突、结局、数字都要与事实一致。
 6. 结尾落到 moral 的意思，但不要照抄 moral。
 7. 不要"据悉""记者""报道称""据了解""采访"等新闻用语。

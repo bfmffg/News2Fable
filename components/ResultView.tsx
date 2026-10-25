@@ -49,11 +49,11 @@ export function ResultView({ busy, article, facts, extraction, result }: ResultV
         : "bg-red-100 text-red-700";
 
   return (
-    <Card className="min-h-[520px]">
-      <CardHeader className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+    <Card className="min-h-[480px]">
+      <CardHeader className="flex flex-col gap-3 pb-4 pt-4 sm:flex-row sm:items-start sm:justify-between">
         <div>
-          <CardTitle>{result?.title || article?.title || "生成结果"}</CardTitle>
-          <CardDescription>
+          <CardTitle className="text-base">{result?.title || article?.title || "生成结果"}</CardTitle>
+          <CardDescription className="text-xs">
             {result
               ? "故事已按抽取事实生成，可在「保真核查」里逐项验收。"
               : facts

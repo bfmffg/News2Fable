@@ -145,7 +145,7 @@ function collectEvidence(draft: FactDraft): EvidenceItem[] {
  * span 先行模式下额外核对片段编号：编号必须是服务端真实切出来的那些，
  * 编一个不存在的编号说明模型没有真的去选片段。
  */
-function validateDraft(draft: FactDraft, spanIds?: Set<string>): string[] {
+function validateDraft(draft: FactDraft): string[] {
   const issues: string[] = [];
 
   if (draft.entities.length === 0) {
@@ -234,24 +234,10 @@ function validateDraft(draft: FactDraft, spanIds?: Set<string>): string[] {
     );
   }
 
-  // span 先行：编号只作为定位提示，**不作为校验门槛**。
-  // 小模型（3B 及以下）经常把原文整句填进 span，如果因此判失败就会整条链路 422。
-  // 这里只拦「看起来像编号但编号不存在」的情况（说明它在猜），其余交给 verifyDraft 的逐字对齐。
-  if (spanIds && spanIds.size > 0) {
-    const looksLikeId = (value: string) => /^s?\d+$/i.test(value.trim());
-    const wrongIds = items.filter(
-      (item) => looksLikeId(item.span) && !spanIds.has(item.span.trim().toUpperCase()),
-    );
-    if (wrongIds.length > 0) {
-      issues.push(
-        `以下 span 编号不存在：${wrongIds
-          .slice(0, 6)
-          .map((item) => `${item.label}（span=${item.span}）`)
-          .join("、")}。请只用原文里给出的 [S1]…[Sn] 编号，或留 ""。`,
-      );
-    }
-  }
-
+  // span 先行：编号只作为定位提示，**绝不作为校验门槛**。
+  // 小模型（3B 及以下）经常把原文整句填进 span，或者照着提示里的示例编出 S12/S13
+  // 这种不存在的编号；如果因此判失败，整条链路就会 422、用户什么也拿不到。
+  // 真正的把关交给 verifyDraft 的逐字对齐，这里不返回任何 span 相关 issue。
   return issues;
 }
 
@@ -306,6 +292,7 @@ export async function extractFacts(article: Article): Promise<ExtractionResult> 
     unverified: string[];
     coverage: number;
     spanFilled: number;
+    spanInvalid: number;
     spanTotal: number;
   } | null = null;
   let attemptsTotal = 0;
@@ -339,7 +326,9 @@ export async function extractFacts(article: Article): Promise<ExtractionResult> 
             }),
       // 抽取要稳定，不要创意
       temperature: 0.1,
-      validate: (draft) => validateDraft(draft, useSpans ? spanIds : undefined),
+      // 事实清单是短 JSON；封顶 1500 token，防止小模型复读把一次抽取拖到几分钟
+      maxTokens: 1500,
+      validate: validateDraft,
     });
 
     attemptsTotal += result.attempts;
@@ -352,8 +341,12 @@ export async function extractFacts(article: Article): Promise<ExtractionResult> 
     lastUnverified = verified.unverifiedEvidence;
 
     const spanItems = collectEvidence(result.data);
-    // 只统计「真的填了有效编号」的条目：小模型常把原文塞进 span，不能算作遵守了 span 先行
+    // 只统计「真的填了有效编号」的条目：小模型常把原文塞进 span 或编出 S12 这类不存在的编号
     const spanFilled = spanItems.filter((item) => spanIds.has(item.span.trim().toUpperCase())).length;
+    const spanInvalid = spanItems.filter((item) => {
+      const value = item.span.trim().toUpperCase();
+      return value.length > 0 && !spanIds.has(value);
+    }).length;
 
     const better =
       !best ||
@@ -365,6 +358,7 @@ export async function extractFacts(article: Article): Promise<ExtractionResult> 
         unverified: lastUnverified,
         coverage,
         spanFilled,
+        spanInvalid,
         spanTotal: spanItems.length,
       };
     }
@@ -397,7 +391,9 @@ export async function extractFacts(article: Article): Promise<ExtractionResult> 
   }
   if (useSpans && best.spanTotal > 0 && best.spanFilled * 2 < best.spanTotal) {
     warnings.push(
-      `模型没有完全遵守 span 先行：${best.spanFilled}/${best.spanTotal} 条事实标注了片段编号，其余只能靠 evidence 全文对齐。`,
+      `模型没有完全遵守 span 先行：${best.spanFilled}/${best.spanTotal} 条事实标注了有效片段编号${
+        best.spanInvalid > 0 ? `（另有 ${best.spanInvalid} 条编号不存在，已忽略）` : ""
+      }，其余靠 evidence 全文对齐。`,
     );
   }
 

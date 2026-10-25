@@ -180,6 +180,7 @@ function createLocalProvider(): LlmProvider {
         userPrompt: request.userPrompt,
         temperature: request.temperature,
         jsonSchema: request.jsonSchema,
+        maxTokens: request.maxTokens,
       });
       if (!text.trim()) {
         throw new LlmError("PROVIDER_EMPTY", "本地模型没有返回内容");

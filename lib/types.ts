@@ -544,15 +544,21 @@ export const EXTRACT_FACTS_JSON_SCHEMA = {
   ],
 } as const;
 
+/**
+ * 结构骨架的 JSON Schema。
+ * 注意 maxLength：小模型会一路写到上限，字段给 1600 字时它能写出 1600 字，
+ * 一次生成就要几分钟。这里按「骨架」的实际需要收紧（60–600 字），
+ * 既让本地模型更快收尾，也不影响正常输出。
+ */
 export const STORY_STRUCTURE_JSON_SCHEMA = {
   type: "object",
   additionalProperties: false,
   properties: {
-    title: { type: "string", maxLength: 80 },
-    beginning: { type: "string", maxLength: 1600 },
-    conflict: { type: "string", maxLength: 1600 },
-    resolution: { type: "string", maxLength: 1600 },
-    moral: { type: "string", maxLength: 400 },
+    title: { type: "string", maxLength: 60 },
+    beginning: { type: "string", maxLength: 600 },
+    conflict: { type: "string", maxLength: 600 },
+    resolution: { type: "string", maxLength: 600 },
+    moral: { type: "string", maxLength: 120 },
     character_mapping: {
       type: "array",
       maxItems: 10,

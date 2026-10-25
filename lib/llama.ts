@@ -13,6 +13,13 @@ type LlamaChatSession = {
       grammar?: unknown;
       maxTokens?: number;
       temperature?: number;
+      /** DRY 惩罚：打断「同一串 token 原样重复」的复读（node-llama-cpp 运行时支持） */
+      dryRepeatPenalty?: {
+        strength: number;
+        base?: number;
+        allowedLength?: number;
+        lastTokens?: number | null;
+      };
     },
   ) => Promise<string>;
 };
@@ -136,6 +143,8 @@ export async function completeWithLlama(input: {
   userPrompt: string;
   temperature: number;
   jsonSchema?: Record<string, unknown>;
+  /** 单次生成的 token 上限；不传则用 LLAMA_MAX_TOKENS */
+  maxTokens?: number;
 }): Promise<string> {
   return inferenceLock.run(async () => {
     const runtime = await getLlamaRuntime();
@@ -159,7 +168,7 @@ export async function completeWithLlama(input: {
 
       const reserved = 256;
       const maxTokens = Math.min(
-        appConfig.llama.maxTokens,
+        input.maxTokens ?? appConfig.llama.maxTokens,
         Math.max(256, appConfig.llama.contextSize - reserved),
       );
 
@@ -167,6 +176,12 @@ export async function completeWithLlama(input: {
         grammar,
         maxTokens,
         temperature: input.temperature,
+        /**
+         * 小模型（3B）很容易陷入复读：同一句话反复输出，一直烧到 maxTokens 才停，
+         * 一次调用就能耗掉几分钟。DRY 惩罚专门打断「同一串 token 原样重复」，
+         * allowedLength 留 3 个 token，正常的「图书馆」「孩子们」这类重复不受影响。
+         */
+        dryRepeatPenalty: { strength: 0.8, allowedLength: 3 },
       });
     } finally {
       sequence.dispose?.();

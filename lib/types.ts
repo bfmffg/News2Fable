@@ -275,6 +275,28 @@ export const JudgeResultSchema = z.object({
 });
 export type JudgeResult = z.infer<typeof JudgeResultSchema>;
 
+/**
+ * 一条可解释的核查失败记录（ConStory-Checker 式的「事实 ↔ 故事」对照）。
+ *
+ * fact 指明是哪一条事实没过，story 摘出故事里对应的那句话，
+ * hint 是可直接执行的修改动作 —— 三者合起来才能让自动重写「改对地方」，
+ * 而不是把「覆盖不足」这种笼统结论丢回给模型。
+ */
+export const ConsistencyIssueSchema = z.object({
+  /** 哪个检查项：causal / behavior / disputes / numbers / entities / events / phrases */
+  check: z.string().default(""),
+  /** 失败类型：missing 缺失 / contradiction 矛盾 / unlinked 因果未连 / one_sided 单边 / weak 太弱 */
+  kind: z.string().default(""),
+  severity: CheckStatusSchema.default("warn"),
+  /** 哪一条事实 */
+  fact: z.string().default(""),
+  /** 故事中的哪一部分（原句摘录，带段号） */
+  story: z.string().default(""),
+  /** 修改建议 */
+  hint: z.string().default(""),
+});
+export type ConsistencyIssue = z.infer<typeof ConsistencyIssueSchema>;
+
 export const FactCheckReportSchema = z.object({
   score: z.number().min(0).max(100),
   level: CheckStatusSchema,
@@ -283,6 +305,8 @@ export const FactCheckReportSchema = z.object({
   missing_entities: z.array(z.string()).default([]),
   uncovered_events: z.array(z.string()).default([]),
   banned_phrases: z.array(z.string()).default([]),
+  /** 结构化失败清单，供自动重写逐条消费 */
+  issues: z.array(ConsistencyIssueSchema).default([]),
   judge: JudgeResultSchema.default({ used: false, verdict: "skipped", score: 0, issues: [] }),
 });
 export type FactCheckReport = z.infer<typeof FactCheckReportSchema>;

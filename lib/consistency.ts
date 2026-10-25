@@ -1,14 +1,17 @@
 import type { FidelityPolicy } from "@/lib/fidelity";
 import {
+  buildArticleIndex,
   coverageRatio,
   normalizeForMatch,
   numberForms,
   phraseUsage,
   pickKeyPhrases,
   toleranceForFidelity,
+  type ArticleIndex,
 } from "@/lib/grounding";
 import type {
   CheckStatus,
+  ConsistencyIssue,
   FactCheckItem,
   FactCheckReport,
   ExtractedFacts,
@@ -20,19 +23,22 @@ import type {
 /**
  * 难点 2 + 4 的验收环节：生成之后，把「抽取的事实」和「最终故事」做一次机械对照。
  *
- * 这里是确定性检查，不依赖模型，因此每次生成都会跑、结果可复现：
- *   数字是否保留 / 实体是否出场 / 时间线事件是否被覆盖 / 因果是否留下痕迹 /
- *   争议是否被单边化 / 是否有新闻腔 / full_story 是否只是结构拼接。
+ * 这里是确定性检查，不依赖模型，因此每次生成都会跑、结果可复现。
+ * 这一版重点加强了 ConStory-Checker 最关心的两类失真：
  *
- * 相比早期版本，这一版做了三件事（对应 ConStory-Checker 一类工作的思路）：
- *   1. 每条检查都给出「哪一条事实没过、差多少」，而不是只给一个总分；
- *   2. 数字允许中文写法（「20 个」↔「二十把椅子」），但逐字策略下必须出现阿拉伯数字；
- *   3. 只把通过原文定位（verified）的事实当成硬性要求 —— 抽取阶段就不可信的事实
- *      不应该在生成阶段反过来判故事不合格。
+ *   ① 因果消失 / 因果不成立：原文写了 A 导致 B，故事里只写了 A 和 B，甚至写反；
+ *   ② 实体行为矛盾：原文说「馆方拒绝延长」，故事写成「馆方同意延长」。
+ *
+ * 做法是把检查从「覆盖率够不够」升级成「状态判定」：
+ *   因果分 linked / unlinked / half / missing 四态，只有 linked 才拿满分；
+ *   实体行为靠「极性词 + 否定词」做确定性对撞，命中就给出原文与故事的原句对照。
+ *
+ * 所有失败都会写进 report.issues（结构化：哪条事实 / 故事哪句 / 怎么改），
+ * 自动重写直接消费这份清单，而不是拿到一句「覆盖不足」自己猜。
  */
 
 /* ------------------------------------------------------------------ *
- * 常量与工具
+ * 常量
  * ------------------------------------------------------------------ */
 
 /** 新闻腔词表：命中即说明故事还停留在「新闻摘要换皮」。 */
@@ -58,15 +64,66 @@ const NEWS_PATTERNS: { label: string; pattern: RegExp }[] = [
 ];
 
 /** 因果连接词：两边事实都在、但没有这类词，说明「因果链」没写出来。 */
-const CAUSAL_CONNECTORS = ["因为", "所以", "因此", "于是", "导致", "结果", "为了", "才", "使得", "促成"];
+const CAUSAL_CONNECTORS = [
+  "因为",
+  "所以",
+  "因此",
+  "于是",
+  "导致",
+  "结果",
+  "为了",
+  "才",
+  "使得",
+  "促成",
+  "以致",
+  "从而",
+];
+
+/**
+ * 行为极性词对：用于发现「故事把原文的行为写反了」。
+ * 只收新闻里高频、方向明确的动词，宁缺毋滥 —— 误报会逼模型乱改。
+ */
+const OPPOSITE_PAIRS: [string, string][] = [
+  ["增加", "减少"],
+  ["上升", "下降"],
+  ["提高", "降低"],
+  ["扩大", "缩小"],
+  ["延长", "缩短"],
+  ["开放", "关闭"],
+  ["启用", "停用"],
+  ["恢复", "暂停"],
+  ["支持", "反对"],
+  ["赞成", "反对"],
+  ["同意", "拒绝"],
+  ["接受", "拒绝"],
+  ["批准", "否决"],
+  ["通过", "驳回"],
+  ["承认", "否认"],
+  ["允许", "禁止"],
+  ["新增", "取消"],
+  ["保留", "撤销"],
+  ["上涨", "下跌"],
+  ["盈利", "亏损"],
+];
+
+const POLARITY_WORDS = [...new Set(OPPOSITE_PAIRS.flat())];
+const OPPOSITES: Record<string, string[]> = {};
+for (const [left, right] of OPPOSITE_PAIRS) {
+  (OPPOSITES[left] ??= []).push(right);
+  (OPPOSITES[right] ??= []).push(left);
+}
+
+/** 否定词：紧贴在极性词前面时，把「延长」变成「没有延长」。 */
+const NEGATION_BEFORE = /(不|没|没有|未|尚未|并未|无法|未能|拒绝|否认|禁止|暂停|停止)[^，。；！？]{0,6}$/;
 
 const WEIGHTS: Record<string, number> = {
   numbers: 3,
   entities: 2,
   events: 3,
-  // 因果靠字符串匹配只能看到「痕迹」，权重压低，真正的因果判断交给可选的模型判官
-  causal: 1,
-  disputes: 1,
+  // 因果与实体行为是本次加强的重点，权重提到 2（原来因果只有 1）
+  causal: 2,
+  behavior: 2,
+  disputes: 2,
   tone: 1,
   structure: 1,
   phrases: 2,
@@ -74,7 +131,11 @@ const WEIGHTS: Record<string, number> = {
 };
 
 /** 这些是「事实骨架」，任何一项 fail 都不该被文风分掩盖。 */
-const HARD_CHECKS = new Set(["numbers", "entities", "events", "phrases"]);
+const HARD_CHECKS = new Set(["numbers", "entities", "events", "phrases", "causal", "behavior"]);
+
+/* ------------------------------------------------------------------ *
+ * 基础工具
+ * ------------------------------------------------------------------ */
 
 function statusFromRatio(ratio: number, threshold: number): CheckStatus {
   if (ratio >= threshold) return "pass";
@@ -105,6 +166,12 @@ function paragraphsOf(text: string): string[] {
     .filter(Boolean);
 }
 
+/** 摘录成一句话，用于 issues 里的「故事中的哪部分」。 */
+function quote(text: string, max = 34): string {
+  const clean = text.replace(/\s+/g, " ").trim();
+  return clean.length <= max ? clean : `${clean.slice(0, max)}…`;
+}
+
 /**
  * 实体名在故事里可能以简称出现（「市图书馆」→「图书馆」、「约瑟夫·拜登」→「拜登」）。
  * 只放宽到 3 字以上的片段，避免「大学」「公司」这类泛称造成假阳性。
@@ -124,8 +191,7 @@ function nameVariants(name: string, type: string): string[] {
 
 /**
  * 事件里的中文数字锚点（「延长开放两小时」↔「久了两个小时」）。
- * 「一」「十」在中文里几乎无处不在，单独出现不足以作为锚点，直接忽略；
- * 其余单字数字（两/三/百…）配合后面的覆盖率门槛使用，误差可控。
+ * 「一」「十」在中文里几乎无处不在，单独出现不足以作为锚点，直接忽略。
  */
 function chineseNumeralAnchors(event: string): string[] {
   const out: string[] = [];
@@ -138,6 +204,161 @@ function chineseNumeralAnchors(event: string): string[] {
     out.push(token);
   }
   return out;
+}
+
+/* ------------------------------------------------------------------ *
+ * 故事侧定位：句子 / 段落 / 实体邻域
+ * ------------------------------------------------------------------ */
+
+type StorySentence = { text: string; norm: string; paragraph: number };
+
+function sentencesOf(text: string): StorySentence[] {
+  const out: StorySentence[] = [];
+  text.split(/\n+/).forEach((paragraph, index) => {
+    for (const piece of paragraph.split(/(?<=[。！？!?；;])/)) {
+      const clean = piece.trim();
+      if (!clean) continue;
+      out.push({ text: clean, norm: normalizeForMatch(clean), paragraph: index + 1 });
+    }
+  });
+  return out;
+}
+
+/** 找出与某条事实最接近的故事原句 —— 用来回答「故事里的哪一部分」。 */
+function closestSentence(
+  sentences: StorySentence[],
+  needleNorm: string,
+): { text: string; ratio: number; paragraph: number } {
+  let best = { text: "", ratio: 0, paragraph: 0 };
+  for (const sentence of sentences) {
+    const ratio = coverageRatio(sentence.norm, needleNorm);
+    if (ratio > best.ratio) {
+      best = { text: sentence.text, ratio, paragraph: sentence.paragraph };
+    }
+  }
+  return best;
+}
+
+type StoryContext = { text: string; paragraph: number };
+
+/**
+ * 取实体每次出现时的「上下文」——优先取它所在的分句，分句太短再退到整句。
+ *
+ * 这一步是行为检查不误报的关键：如果只看 ±N 字的窗口，
+ * 「…家长希望延长…馆方表示无法延长…」会把家长的诉求算到馆方头上，直接判成矛盾。
+ */
+function contextsAround(index: ArticleIndex, needle: string): StoryContext[] {
+  if (!needle) return [];
+  const out: StoryContext[] = [];
+  let from = 0;
+  let hits = 0;
+  while (hits < 6) {
+    const at = index.norm.indexOf(needle, from);
+    if (at < 0) break;
+    out.push(contextAt(index, at));
+    from = at + needle.length;
+    hits += 1;
+  }
+  return out;
+}
+
+function contextAt(index: ArticleIndex, normAt: number): StoryContext {
+  const raw = index.raw;
+  const rawAt = index.map[normAt] ?? 0;
+
+  let sentenceStart = rawAt;
+  while (sentenceStart > 0 && !/[。！？!?；;\n]/.test(raw[sentenceStart - 1])) sentenceStart -= 1;
+  let sentenceEnd = rawAt;
+  while (sentenceEnd < raw.length && !/[。！？!?；;\n]/.test(raw[sentenceEnd])) sentenceEnd += 1;
+  const sentence = raw.slice(sentenceStart, sentenceEnd);
+  const offset = rawAt - sentenceStart;
+
+  let clauseStart = 0;
+  for (let i = offset - 1; i >= 0; i -= 1) {
+    if (/[，,、：:]/.test(sentence[i])) {
+      clauseStart = i + 1;
+      break;
+    }
+  }
+  let clauseEnd = sentence.length;
+  for (let i = offset; i < sentence.length; i += 1) {
+    if (/[，,、：:]/.test(sentence[i])) {
+      clauseEnd = i;
+      break;
+    }
+  }
+
+  const clause = sentence.slice(clauseStart, clauseEnd).trim();
+  const text = clause.length >= 10 ? clause : sentence.trim();
+  return { text, paragraph: raw.slice(0, sentenceStart).split(/\n+/).length };
+}
+
+/* ------------------------------------------------------------------ *
+ * 行为极性对撞
+ * ------------------------------------------------------------------ */
+
+type PolarityHit = { word: string; negated: boolean };
+
+/** 找出文本里出现的极性词，并判断它前面有没有否定词。 */
+function polarityIn(text: string): PolarityHit[] {
+  const out: PolarityHit[] = [];
+  for (const word of POLARITY_WORDS) {
+    let at = text.indexOf(word);
+    while (at >= 0) {
+      const before = text.slice(Math.max(0, at - 10), at);
+      out.push({ word, negated: NEGATION_BEFORE.test(before) });
+      at = text.indexOf(word, at + word.length);
+    }
+  }
+  return out;
+}
+
+/**
+ * 把「事实里的行为」和「故事里同一实体的行为」做对撞。
+ *
+ * 两类矛盾：
+ *   ① 同一个词被加了否定（原文「延长」→ 故事「没有延长」）；
+ *   ② 换成了反义词（原文「延长」→ 故事「缩短」）。
+ * 若原文同一组反义词都出现过（说明原文本身在对比），跳过该组，避免误报。
+ */
+function behaviorConflicts(factText: string, windowText: string): string[] {
+  const factHits = polarityIn(factText);
+  if (factHits.length === 0) return [];
+
+  const storyHits = polarityIn(windowText);
+  if (storyHits.length === 0) return [];
+
+  const excluded = new Set<string>();
+  for (const [left, right] of OPPOSITE_PAIRS) {
+    if (factText.includes(left) && factText.includes(right)) {
+      excluded.add(left);
+      excluded.add(right);
+    }
+  }
+
+  const conflicts: string[] = [];
+  for (const fact of factHits) {
+    if (excluded.has(fact.word)) continue;
+
+    // ① 同词否定状态不同
+    for (const story of storyHits) {
+      if (story.word !== fact.word) continue;
+      if (story.negated !== fact.negated) {
+        conflicts.push(
+          `原文是「${fact.negated ? "没有" : ""}${fact.word}」，故事写成「${story.negated ? "没有" : ""}${story.word}」`,
+        );
+      }
+    }
+
+    // ② 换成反义词（原文是否定时语义太含糊，跳过）
+    if (fact.negated) continue;
+    for (const opposite of OPPOSITES[fact.word] ?? []) {
+      const hit = storyHits.find((item) => item.word === opposite && !item.negated);
+      if (hit) conflicts.push(`原文是「${fact.word}」，故事写成「${hit.word}」`);
+    }
+  }
+
+  return [...new Set(conflicts)];
 }
 
 /* ------------------------------------------------------------------ *
@@ -154,9 +375,15 @@ export function checkConsistency(input: {
   const { facts, structure, policy, mode } = input;
   const fullStory = input.fullStory.trim();
   const storyNorm = normalizeForMatch(fullStory);
+  const storyIndex = buildArticleIndex(fullStory);
   const paragraphs = paragraphsOf(fullStory);
   const paragraphNorms = paragraphs.map((paragraph) => normalizeForMatch(paragraph));
+  const sentences = sentencesOf(fullStory);
   const checks: FactCheckItem[] = [];
+  const issues: ConsistencyIssue[] = [];
+
+  /** 高保真更严格：同一个失败项在不同档位下的严重度不同。 */
+  const strict = policy.fidelity >= 90;
 
   /** 未通过原文定位的事实不计入硬性要求，但要在 detail 里说明，避免用户以为检查漏了。 */
   const skipNote = (skipped: number, label: string) =>
@@ -183,6 +410,19 @@ export function checkConsistency(input: {
       numberMissing.push(
         policy.numberPolicy === "verbatim" ? `${label}（须逐字出现）` : `${label}（可写中文，但不能省）`,
       );
+      // 数字没写进故事时，指一句「最接近的相关句子」，让模型知道该往哪段补
+      const near = closestSentence(sentences, normalizeForMatch(item.meaning || item.value));
+      issues.push({
+        check: "numbers",
+        kind: "missing",
+        severity: "fail",
+        fact: `数字「${label}」${item.meaning ? `（原文指：${item.meaning}）` : ""}`,
+        story: near.text ? `最接近的是第 ${near.paragraph} 段「${quote(near.text)}」` : "",
+        hint:
+          policy.numberPolicy === "verbatim"
+            ? `把「${label}」原样写回故事，不能写成「很多」「不少」。`
+            : `把「${label}」写回故事（可以写成中文数字，但不能省掉）。`,
+      });
     }
   }
   const numberRatio =
@@ -204,7 +444,7 @@ export function checkConsistency(input: {
     missing: numberMissing,
   });
 
-  /* 2. 实体：要么真名出现，要么映射出的角色名在正文里真的演了戏 */
+  /* 2. 实体出场：要么真名出现，要么映射出的角色名在正文里真的演了戏 */
   const trustedEntities = facts.entities.filter((item) => item.verified);
   const entityMissing: string[] = [];
   for (const entity of trustedEntities) {
@@ -222,6 +462,19 @@ export function checkConsistency(input: {
         ? `${entity.name}（已映射为「${mapping.fable_role}」，但正文没让这个角色出场）`
         : `${entity.name}（没有映射，也没有在正文出现）`,
     );
+    issues.push({
+      check: "entities",
+      kind: "missing",
+      severity: "warn",
+      fact: `实体「${entity.name}」${entity.role ? `（原文中它${entity.role}）` : ""}`,
+      story: (() => {
+        const near = closestSentence(sentences, normalizeForMatch(entity.role || entity.name));
+        return near.text ? `最接近的是第 ${near.paragraph} 段「${quote(near.text)}」` : "";
+      })(),
+      hint: mapping
+        ? `让「${mapping.fable_role}」在正文里真的出场并做一件原文里写过的事，不要只在角色表里提一句。`
+        : "让它以真名或对应角色出场，并做一件原文里写过的事。",
+    });
   }
   const entityRatio =
     trustedEntities.length === 0 ? 1 : 1 - entityMissing.length / trustedEntities.length;
@@ -237,7 +490,107 @@ export function checkConsistency(input: {
     missing: entityMissing,
   });
 
-  /* 3. 时间线事件：覆盖率 + 数字/实体锚点；时间点单独核查 */
+  /* 3. 实体行为：出场了还不够，做的事不能和已验证的事实相反 */
+  const behaviorConflictsFound: ConsistencyIssue[] = [];
+  const behaviorNotShown: string[] = [];
+  const conflictingEntities = new Set<string>();
+  let behaviorChecked = 0;
+  let behaviorOk = 0;
+
+  for (const entity of trustedEntities) {
+    const variants = nameVariants(entity.name, entity.type);
+    const mapping = structure.character_mapping.find((item) => {
+      const real = normalizeForMatch(item.real_entity);
+      return real.length > 0 && variants.some((name) => real.includes(name) || name.includes(real));
+    });
+    const roleNorm = mapping ? normalizeForMatch(mapping.fable_role) : "";
+    const contexts = [...variants, roleNorm]
+      .filter(Boolean)
+      .flatMap((needle) => contextsAround(storyIndex, needle));
+    if (contexts.length === 0) continue; // 没出场的问题交给「实体出场」
+
+    behaviorChecked += 1;
+    const factText = `${entity.role} ${entity.evidence}`.trim();
+    const factWords = [...new Set(polarityIn(factText).map((item) => item.word))];
+    const roleText = normalizeForMatch(entity.role);
+
+    let shown = false;
+    const conflicts: { detail: string; story: string }[] = [];
+    for (const context of contexts) {
+      const contextNorm = normalizeForMatch(context.text);
+      if (factWords.some((word) => contextNorm.includes(normalizeForMatch(word)))) shown = true;
+      if (roleText && coverageRatio(contextNorm, roleText) >= 0.5) shown = true;
+
+      for (const detail of behaviorConflicts(factText, context.text)) {
+        if (conflicts.some((item) => item.detail === detail)) continue; // 同一处矛盾只报一次
+        conflicts.push({ detail, story: `第 ${context.paragraph} 段「${quote(context.text)}」` });
+      }
+    }
+
+    if (conflicts.length > 0) {
+      // 中等保真也「不能换事实」（见 fidelity 约束），只有高度童话化才降级成警告
+      const severity: CheckStatus = policy.band === "playful" ? "warn" : "fail";
+      conflictingEntities.add(entity.name);
+      for (const conflict of conflicts.slice(0, 2)) {
+        const issue: ConsistencyIssue = {
+          check: "behavior",
+          kind: "contradiction",
+          severity,
+          fact: `实体「${entity.name}」${entity.role ? `：原文说它${entity.role}` : ""}（证据：${quote(entity.evidence, 28)}）`,
+          story: conflict.story,
+          hint: `这里和原文相反：${conflict.detail}。请改成原文里的做法，或干脆不写这个动作。`,
+        };
+        issues.push(issue);
+        behaviorConflictsFound.push(issue);
+      }
+      continue;
+    }
+
+    // 只有事实里能提取出「方向明确的动作」时，才敢判断「行为没体现」；
+    // 否则像「馆长，说明经费来源」这种描述性 role 会大面积误报。
+    if (factWords.length > 0 && !shown) {
+      behaviorNotShown.push(entity.name);
+      issues.push({
+        check: "behavior",
+        kind: "weak",
+        severity: "warn",
+        fact: `实体「${entity.name}」的行为没被体现（原文：${quote(entity.role || entity.evidence, 28)}）`,
+        story: contexts[0] ? `第 ${contexts[0].paragraph} 段「${quote(contexts[0].text)}」` : "",
+        hint: "它出场了，但没做原文里那件事。请补一个具体动作，别只提名字。",
+      });
+      continue;
+    }
+
+    behaviorOk += 1;
+  }
+
+  const behaviorRatio = behaviorChecked === 0 ? 1 : behaviorOk / behaviorChecked;
+  const behaviorStatus: CheckStatus =
+    behaviorChecked === 0
+      ? "pass"
+      : behaviorConflictsFound.length > 0
+        ? policy.band === "playful"
+          ? "warn"
+          : "fail"
+        : behaviorNotShown.length * 2 > behaviorChecked
+          ? "warn"
+          : "pass";
+  checks.push({
+    id: "behavior",
+    label: "实体行为",
+    status: behaviorStatus,
+    detail:
+      behaviorChecked === 0
+        ? "关键实体都没有出场，行为无从核对"
+        : `${behaviorChecked} 个出场实体中，${conflictingEntities.size} 个行为与原文矛盾、${behaviorNotShown.length} 个行为没体现${policy.band === "playful" ? "（高度童话化：矛盾只记警告）" : "（矛盾直接判不通过）"}`,
+    ratio: Math.max(0, Math.min(1, behaviorRatio)),
+    missing: [
+      ...behaviorConflictsFound.map((issue) => issue.fact),
+      ...behaviorNotShown.map((name) => `${name}（行为没体现）`),
+    ],
+  });
+
+  /* 4. 时间线事件：覆盖率 + 数字/实体锚点；时间点单独核查 */
   const threshold = eventThreshold(policy);
   const trustedTimeline = facts.timeline.filter((item) => item.verified);
   const uncovered: string[] = [];
@@ -262,6 +615,15 @@ export function checkConsistency(input: {
 
     if (!covered) {
       uncovered.push(`${item.event}（当前覆盖 ${percent(ratio)}，要求 ${percent(threshold)}）`);
+      const near = closestSentence(sentences, eventNorm);
+      issues.push({
+        check: "events",
+        kind: "missing",
+        severity: "fail",
+        fact: `事件「${item.event}」${item.time ? `（时间：${item.time}）` : ""}`,
+        story: near.text ? `最接近的是第 ${near.paragraph} 段「${quote(near.text)}」（覆盖 ${percent(near.ratio)}）` : "",
+        hint: "把这件事写进冲突或结局段落，保留原来的先后顺序。",
+      });
     }
 
     const time = item.time.trim();
@@ -287,60 +649,98 @@ export function checkConsistency(input: {
     missing: uncovered,
   });
 
-  /* 4. 因果：两边都要有痕迹，且最好落在同一段里 —— 否则只是「都提到了」，因果链没写出来 */
+  /* 5. 因果：四态判定 —— 只有「因、果、连接」三者都在才算保留 */
   const trustedCausal = facts.causal_links.filter((item) => item.verified);
   const brokenCausal: string[] = [];
-  const halfCausal: string[] = [];
+  const unlinkedCausal: string[] = [];
   let causalCredit = 0;
   for (const link of trustedCausal) {
     const causeNorm = normalizeForMatch(link.cause);
     const effectNorm = normalizeForMatch(link.effect);
     const causeRatio = coverageRatio(storyNorm, causeNorm);
     const effectRatio = coverageRatio(storyNorm, effectNorm);
+    const bothPresent = causeRatio >= 0.28 && effectRatio >= 0.24;
+    const oneSide = Math.max(causeRatio, effectRatio) >= 0.3;
+
+    // 同一段里同时出现因与果，或某段含连接词且至少有一侧
+    const together = paragraphNorms.some(
+      (paragraph) =>
+        coverageRatio(paragraph, causeNorm) >= 0.5 && coverageRatio(paragraph, effectNorm) >= 0.5,
+    );
+    const connectorNear = paragraphNorms.some(
+      (paragraph) =>
+        CAUSAL_CONNECTORS.some((word) => paragraph.includes(word)) &&
+        (coverageRatio(paragraph, causeNorm) >= 0.35 || coverageRatio(paragraph, effectNorm) >= 0.35),
+    );
+    const linked = bothPresent && (together || connectorNear);
 
     let credit = 0;
-    if (causeRatio >= 0.35 && effectRatio >= 0.28) credit = 1;
-    else if (
-      (causeRatio >= 0.3 && effectRatio >= 0.15) ||
-      (effectRatio >= 0.3 && causeRatio >= 0.15)
-    )
-      credit = 0.5;
+    if (linked) credit = 1;
+    else if (bothPresent) credit = 0.5;
+    else if (oneSide) credit = 0.25;
+    causalCredit += credit;
 
-    if (credit > 0) {
-      // 因果痕迹：因与果出现在同一段，或同一段里出现因果连接词
-      const together = paragraphNorms.some(
-        (paragraph) =>
-          coverageRatio(paragraph, causeNorm) >= 0.5 &&
-          coverageRatio(paragraph, effectNorm) >= 0.5,
+    const pair = `${link.cause} → ${link.effect}`;
+    if (credit < 1) {
+      const near = closestSentence(
+        sentences,
+        causeRatio >= effectRatio ? causeNorm : effectNorm,
       );
-      const linked =
-        together || paragraphNorms.some((paragraph) =>
-          CAUSAL_CONNECTORS.some((word) => paragraph.includes(word)),
-        );
-      if (!linked) credit = Math.min(credit, 0.6);
-      if (credit < 1) halfCausal.push(`${link.cause} → ${link.effect}`);
-      causalCredit += credit;
-    } else {
-      brokenCausal.push(`${link.cause} → ${link.effect}`);
+      const storyPart = near.text
+        ? `第 ${near.paragraph} 段「${quote(near.text)}」（因 ${percent(causeRatio)} / 果 ${percent(effectRatio)}）`
+        : "故事里找不到对应的句子";
+
+      if (bothPresent) {
+        unlinkedCausal.push(`${pair}（因与果都提到了，但没写出因果关系）`);
+        issues.push({
+          check: "causal",
+          kind: "unlinked",
+          severity: strict ? "fail" : "warn",
+          fact: `因果链「${link.cause}」导致「${link.effect}」`,
+          story: storyPart,
+          hint: `两件事都写了，但读不出谁导致谁。用「于是」「结果」「因为…所以」把「${link.cause}」和「${link.effect}」连在同一段里。`,
+        });
+      } else if (oneSide) {
+        brokenCausal.push(`${pair}（只剩一侧痕迹）`);
+        issues.push({
+          check: "causal",
+          kind: "missing",
+          severity: "fail",
+          fact: `因果链「${link.cause}」导致「${link.effect}」`,
+          story: storyPart,
+          hint: `因果链断了一半：${causeRatio >= effectRatio ? "写了原因，没写结果" : "写了结果，没写原因"}。请把缺的那一半补进同一段。`,
+        });
+      } else {
+        brokenCausal.push(`${pair}（因果完全消失）`);
+        issues.push({
+          check: "causal",
+          kind: "missing",
+          severity: "fail",
+          fact: `因果链「${link.cause}」导致「${link.effect}」`,
+          story: storyPart,
+          hint: "这条因果在故事里完全消失了。请让前一件事成为后一件事的原因，不要只保留结果。",
+        });
+      }
     }
   }
   const causalRatio = trustedCausal.length === 0 ? 1 : causalCredit / trustedCausal.length;
+  const causalThreshold = strict ? 0.85 : policy.band === "medium" ? 0.6 : 0.4;
   checks.push({
     id: "causal",
     label: "因果保留",
     status:
-      trustedCausal.length === 0 ? "pass" : statusFromRatio(causalRatio, 0.5),
+      trustedCausal.length === 0 ? "pass" : statusFromRatio(causalRatio, causalThreshold),
     detail:
       trustedCausal.length === 0
         ? facts.causal_links.length > 0
           ? "因果链均未通过定位，本次不作为硬性要求"
           : "原文没有明确因果"
-        : `${Math.round(causalCredit * 10) / 10}/${trustedCausal.length} 条因果链保留（只有一方痕迹记 0.5，两方都在但没连起来最多记 0.6）${skipNote(facts.causal_links.length - trustedCausal.length, "因果")}`,
+        : `${Math.round(causalCredit * 10) / 10}/${trustedCausal.length} 条因果链成立（因+果+连接都齐才算满分；要求 ${percent(causalThreshold)}）${skipNote(facts.causal_links.length - trustedCausal.length, "因果")}`,
     ratio: causalRatio,
-    missing: [...brokenCausal, ...halfCausal.map((item) => `${item}（因果没连起来）`)],
+    missing: [...brokenCausal, ...unlinkedCausal],
   });
 
-  /* 5. 争议：只写一方立场 = 失真。逐条立场判断，能指出被漏掉的是哪一方 */
+  /* 6. 争议：多方立场不能被单边化，高保真更严格 */
   const trustedDisputes = facts.disputes.filter((item) => item.verified);
   const silentDisputes: string[] = [];
   const oneSided: string[] = [];
@@ -355,6 +755,15 @@ export function checkConsistency(input: {
 
     if (coveredPositions.length === 0 && topicRatio < 0.25) {
       silentDisputes.push(dispute.topic);
+      const near = closestSentence(sentences, normalizeForMatch(dispute.topic));
+      issues.push({
+        check: "disputes",
+        kind: "missing",
+        severity: "fail",
+        fact: `争议「${dispute.topic}」（各方：${dispute.positions.join(" / ") || "仅一方"}）`,
+        story: near.text ? `最接近的是第 ${near.paragraph} 段「${quote(near.text)}」` : "",
+        hint: "这个故事里的分歧被抹掉了，请把争议本身写出来。",
+      });
       continue;
     }
     if (dispute.positions.length >= 2 && coveredPositions.length === 1) {
@@ -362,27 +771,38 @@ export function checkConsistency(input: {
       oneSided.push(
         `${dispute.topic}（只写了「${coveredPositions[0].text.slice(0, 20)}」，缺「${missingSide?.text.slice(0, 20) ?? "另一方"}」）`,
       );
-      disputeCredit += 0.5;
+      disputeCredit += 0.4;
+      const near = closestSentence(sentences, normalizeForMatch(coveredPositions[0].text));
+      issues.push({
+        check: "disputes",
+        kind: "one_sided",
+        severity: strict ? "fail" : "warn",
+        fact: `争议「${dispute.topic}」只呈现了一方：${coveredPositions[0].text}`,
+        story: near.text ? `第 ${near.paragraph} 段「${quote(near.text)}」` : "",
+        hint: `另一方被忽略了：请补上「${missingSide?.text.slice(0, 30) ?? "原文里的另一方说法"}」，两边都要出场。`,
+      });
       continue;
     }
     disputeCredit += 1;
   }
   const disputeRatio = trustedDisputes.length === 0 ? 1 : disputeCredit / trustedDisputes.length;
+  const disputeThreshold = strict ? 0.9 : policy.band === "medium" ? 0.7 : 0.5;
   checks.push({
     id: "disputes",
     label: "争议呈现",
-    status: trustedDisputes.length === 0 ? "pass" : statusFromRatio(disputeRatio, 0.5),
+    status:
+      trustedDisputes.length === 0 ? "pass" : statusFromRatio(disputeRatio, disputeThreshold),
     detail:
       trustedDisputes.length === 0
         ? facts.disputes.length > 0
           ? "争议点均未通过定位，本次不作为硬性要求"
           : "原文未呈现争议"
-        : `${trustedDisputes.length - silentDisputes.length}/${trustedDisputes.length} 个争议点出现，其中 ${oneSided.length} 个被单边化${skipNote(facts.disputes.length - trustedDisputes.length, "争议")}`,
+        : `${trustedDisputes.length - silentDisputes.length}/${trustedDisputes.length} 个争议点出现，其中 ${oneSided.length} 个被单边化（要求 ${percent(disputeThreshold)}）${skipNote(facts.disputes.length - trustedDisputes.length, "争议")}`,
     ratio: disputeRatio,
     missing: [...silentDisputes, ...oneSided],
   });
 
-  /* 6. 文风：新闻腔是「新闻摘要套壳」的典型特征 */
+  /* 7. 文风：新闻腔是「新闻摘要套壳」的典型特征 */
   const toneHits: { label: string; text: string }[] = [];
   for (const phrase of BANNED_PHRASES) {
     if (fullStory.includes(phrase)) toneHits.push({ label: "新闻用语", text: phrase });
@@ -412,7 +832,7 @@ export function checkConsistency(input: {
     missing: hits,
   });
 
-  /* 7. 结构：full_story 必须是独立成篇，而不是三段拼接 */
+  /* 8. 结构：full_story 必须是独立成篇，而不是三段拼接 */
   const partsLength =
     structure.beginning.length + structure.conflict.length + structure.resolution.length;
   const lengthRatio = partsLength === 0 ? 1 : fullStory.length / partsLength;
@@ -442,11 +862,11 @@ export function checkConsistency(input: {
   });
 
   /**
-   * 8. 原文短语复用（span 先行的生成侧验收）。
+   * 9. 原文短语复用（span 先行的生成侧验收）。
    *
    * 高保真（fidelity ≥ 80）时，故事不能只是「意思对」，还要把原文的关键表述留下：
    * 这些短语都是 pickKeyPhrases 从已验证 evidence 里截出来的连续子串，
-   * 所以要求「逐字出现」是合理的；容忍度按 fidelity 走，避免高保真被同义改写蒙混过去。
+   * 所以要求「逐字出现」是合理的；容忍度按 fidelity 走。
    */
   const keyPhrases = policy.fidelity >= 80 ? pickKeyPhrases(facts, 10) : [];
   if (keyPhrases.length > 0) {
@@ -456,10 +876,19 @@ export function checkConsistency(input: {
       const usage = phraseUsage(fullStory, phrase, tolerance);
       if (!usage.used) {
         phraseMissing.push(`${phrase}（最接近处 ${percent(usage.similarity)}）`);
+        const near = closestSentence(sentences, normalizeForMatch(phrase));
+        issues.push({
+          check: "phrases",
+          kind: "missing",
+          severity: "warn",
+          fact: `原文关键短语「${phrase}」`,
+          story: near.text ? `第 ${near.paragraph} 段「${quote(near.text)}」` : "",
+          hint: "这是原文里的原话，请原样嵌进正文（可以加前后文，但不能换说法）。",
+        });
       }
     }
     const phraseRatio = 1 - phraseMissing.length / keyPhrases.length;
-    const phraseThreshold = policy.fidelity >= 90 ? 0.9 : 0.75;
+    const phraseThreshold = strict ? 0.9 : 0.75;
     checks.push({
       id: "phrases",
       label: "原文短语复用",
@@ -471,7 +900,7 @@ export function checkConsistency(input: {
   }
 
   /**
-   * 9. 事实可信度：如果抽取到的事实全部没通过原文定位，后面的检查其实没有依据，
+   * 10. 事实可信度：如果抽取到的事实全部没通过原文定位，后面的检查其实没有依据，
    * 必须显式说出来，否则「全部跳过」会算出一个虚高的分数。
    */
   const totalFactItems =
@@ -512,7 +941,6 @@ export function checkConsistency(input: {
   const anyFailed = checks.some((check) => check.status === "fail");
   let level: CheckStatus =
     score >= policy.minCheckScore ? "pass" : score >= policy.minCheckScore - 15 ? "warn" : "fail";
-  // 任何一项 fail（哪怕是文风）都不该被加权平均稀释成 pass
   if (anyFailed && level === "pass") level = "warn";
   if (hardFailed.length > 0 && policy.band === "high") level = "fail";
 
@@ -524,8 +952,16 @@ export function checkConsistency(input: {
     missing_entities: entityMissing,
     uncovered_events: uncovered,
     banned_phrases: hits,
+    // 严重度高的排前面：重写时先修矛盾，再补覆盖
+    issues: issues.sort((a, b) => severityRank(b.severity) - severityRank(a.severity)),
     judge: { used: false, verdict: "skipped", score: 0, issues: [] },
   };
+}
+
+function severityRank(severity: CheckStatus): number {
+  if (severity === "fail") return 2;
+  if (severity === "warn") return 1;
+  return 0;
 }
 
 /* ------------------------------------------------------------------ *
@@ -535,93 +971,76 @@ export function checkConsistency(input: {
 /**
  * 把核查结果翻译成「可以直接喂给模型的具体修改指令」。
  *
- * 旧版只把 check.detail 拼起来丢回去，模型看到的是「数字保真——2/5 个数字…」，
- * 依然不知道要补哪几个数字。这里逐条落到具体事实，并给出改写动作。
+ * 优先消费 report.issues：每条都带「哪条事实 / 故事哪句 / 怎么改」，
+ * 模型看到的就不再是「覆盖不足」这种笼统结论，而是「第 3 段把馆方的拒绝写成了同意」。
  */
 export function collectRepairIssues(input: {
   report: FactCheckReport;
   facts: ExtractedFacts;
   policy: FidelityPolicy;
 }): string[] {
-  const { report, facts, policy } = input;
+  const { report, policy } = input;
   const lines: string[] = [];
+  const seen = new Set<string>();
 
-  const byId = (id: string) => report.checks.find((check) => check.id === id);
+  const push = (line: string) => {
+    if (seen.has(line)) return;
+    seen.add(line);
+    lines.push(line);
+  };
 
-  const numbers = byId("numbers");
-  if (numbers && numbers.status !== "pass") {
-    for (const missing of numbers.missing.slice(0, 4)) {
-      const label = missing.replace(/（.*）$/, "");
-      const item = facts.numbers.find(
-        (candidate) => `${candidate.value}${candidate.unit}`.trim() === label,
-      );
-      const meaning = item?.meaning ? `，它在原文里指「${item.meaning}」` : "";
-      const how =
-        policy.numberPolicy === "verbatim"
-          ? `请把「${label}」原样写回故事，不能写成「很多」「不少」`
-          : `请把「${label}」写回故事（可以写成中文数字，但不能省掉）`;
-      lines.push(`缺失数字：${label}${meaning}。${how}。`);
-    }
+  const byCheck = (id: string) => report.issues.filter((issue) => issue.check === id);
+
+  /* 因果优先：这是最容易「看起来对、其实断了」的一项 */
+  for (const issue of byCheck("causal").slice(0, 4)) {
+    push(`【因果】${issue.fact}。故事里对应的是 ${issue.story || "（找不到对应段落）"}。${issue.hint}`);
   }
 
-  const entities = byId("entities");
-  if (entities && entities.status !== "pass") {
-    for (const missing of entities.missing.slice(0, 4)) {
-      lines.push(
-        `实体缺席：${missing}。请让它在正文里真的出现并做一件原文里写过的事（不要只在角色表里提一句）。`,
-      );
-    }
+  /* 实体行为矛盾：比缺事实更严重，排在覆盖问题之前 */
+  for (const issue of byCheck("behavior").slice(0, 4)) {
+    const tag = issue.kind === "contradiction" ? "行为矛盾" : "行为缺失";
+    push(`【${tag}】${issue.fact}。故事里对应的是 ${issue.story || "（找不到对应段落）"}。${issue.hint}`);
   }
 
-  const events = byId("events");
-  if (events && events.status !== "pass") {
-    for (const missing of events.missing.slice(0, 4)) {
-      lines.push(`事件漏写：${missing}。请把这件事写进冲突或结局段落，保留原来的先后顺序。`);
-    }
+  for (const issue of byCheck("disputes").slice(0, 3)) {
+    const tag = issue.kind === "one_sided" ? "争议单边" : "争议缺失";
+    push(`【${tag}】${issue.fact}。${issue.story ? `故事里对应的是 ${issue.story}。` : ""}${issue.hint}`);
   }
 
-  const causal = byId("causal");
-  if (causal && causal.status !== "pass") {
-    for (const missing of causal.missing.slice(0, 3)) {
-      lines.push(
-        `因果断裂：${missing}。故事里要让人读得出前一件事导致了后一件事，可以用「于是」「结果」「因为…所以」把两句连起来。`,
-      );
-    }
+  for (const issue of byCheck("numbers").slice(0, 4)) {
+    push(`【数字】${issue.fact}。${issue.hint}`);
   }
 
-  const disputes = byId("disputes");
-  if (disputes && disputes.status !== "pass") {
-    for (const missing of disputes.missing.slice(0, 3)) {
-      lines.push(`争议失真：${missing}。争议必须各方都出场，不能只写一方就下结论。`);
-    }
+  for (const issue of byCheck("entities").slice(0, 4)) {
+    push(`【实体】${issue.fact}。${issue.hint}`);
   }
 
-  const tone = byId("tone");
+  for (const issue of byCheck("events").slice(0, 4)) {
+    push(`【事件】${issue.fact}。${issue.story ? `故事里对应的是 ${issue.story}。` : ""}${issue.hint}`);
+  }
+
+  for (const issue of byCheck("phrases").slice(0, 4)) {
+    push(`【原话】${issue.fact}。${issue.hint}`);
+  }
+
+  const tone = report.checks.find((check) => check.id === "tone");
   if (tone && tone.status !== "pass" && tone.missing.length > 0) {
-    lines.push(
-      `新闻腔：删掉或改写这些词——${tone.missing.slice(0, 5).join("、")}；改成场景、动作或人物对话。`,
+    push(
+      `【文风】删掉或改写这些词——${tone.missing.slice(0, 5).join("、")}；改成场景、动作或人物对话。`,
     );
   }
 
-  const phrases = byId("phrases");
-  if (phrases && phrases.status !== "pass" && phrases.missing.length > 0) {
-    lines.push(
-      `原文短语没保留：${phrases.missing
-        .slice(0, 4)
-        .map((item) => item.replace(/（.*）$/, ""))
-        .join("；")}。这些是原文里的原话，请把它们原样嵌进正文（可以加前后文，但不能换说法）。`,
-    );
-  }
-
-  const structure = byId("structure");
+  const structure = report.checks.find((check) => check.id === "structure");
   if (structure && structure.status !== "pass") {
-    lines.push(
-      `结构问题：${structure.detail}。请用过渡句把开端、冲突、结局连成一篇连贯故事，不要逐段照抄骨架，段落保持在 5–8 段。`,
+    push(
+      `【结构】${structure.detail}。请用过渡句把开端、冲突、结局连成一篇连贯故事，不要逐段照抄骨架，段落保持在 5–8 段。`,
     );
   }
 
   if (lines.length === 0) {
-    lines.push("上一版没有硬性事实错误，但整体读起来还不够像故事：请加强场景与动作，同时保持所有数字、事件与结局不变。");
+    lines.push(
+      "上一版没有硬性事实错误，但整体读起来还不够像故事：请加强场景与动作，同时保持所有数字、事件与结局不变。",
+    );
   }
 
   // 保真度越高，越要强调「只换包装」
@@ -631,7 +1050,7 @@ export function collectRepairIssues(input: {
     );
   }
 
-  return lines.slice(0, 9);
+  return lines.slice(0, 10);
 }
 
 export function withJudge(report: FactCheckReport, judge: JudgeResult): FactCheckReport {

@@ -49,6 +49,14 @@ export async function extractArticleFromUrl(url: string): Promise<Article> {
   } catch (error) {
     // 网络层失败（DNS 被污染 / 连接超时 / 被重置）在墙内外网站都很常见，
     // 必须把「为什么抓不到」说清楚，并指一条能走通的路，而不是丢一个 fetch failed。
+    const code =
+      (error as NodeJS.ErrnoException | undefined)?.code ??
+      (error as { cause?: NodeJS.ErrnoException } | undefined)?.cause?.code;
+    if (code === "ENOTFOUND") {
+      throw new Error(
+        "这个域名无法解析（DNS 查不到记录），链接可能已经失效或抄写有误。请检查链接，或直接把正文粘贴到「粘贴文本」页签。",
+      );
+    }
     const timedOut =
       error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError");
     throw new Error(

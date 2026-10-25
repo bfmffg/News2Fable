@@ -58,7 +58,7 @@ export function errorResponse(error: unknown): NextResponse<ApiErrorBody> {
 
   const message = error instanceof Error ? error.message : "未知错误";
   const isInputError =
-    /只接受|请提供|请粘贴|正文太短|无法从该页面|抓取新闻失败|无法连接到该网站|连接该网站超时/.test(
+    /只接受|请提供|请粘贴|正文太短|无法从该页面|抓取新闻失败|无法连接到该网站|连接该网站超时|域名无法解析/.test(
       message,
     ) || error instanceof SyntaxError;
 

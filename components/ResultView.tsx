@@ -22,13 +22,15 @@ import { cn } from "@/lib/utils";
 
 type ResultViewProps = {
   busy: "idle" | "extracting" | "generating";
+  /** 上一步的失败原因，常驻显示，避免用户以为「点了没反应」 */
+  error?: string | null;
   article: Article | null;
   facts: ExtractedFacts | null;
   extraction: ExtractionMeta | null;
   result: FableOutput | null;
 };
 
-export function ResultView({ busy, article, facts, extraction, result }: ResultViewProps) {
+export function ResultView({ busy, error, article, facts, extraction, result }: ResultViewProps) {
   const handleCopy = async () => {
     if (!result) return;
     await copyText(fableToMarkdown(result));
@@ -75,6 +77,18 @@ export function ResultView({ busy, article, facts, extraction, result }: ResultV
         ) : null}
       </CardHeader>
       <CardContent>
+        {error ? (
+          <div
+            role="alert"
+            className="mb-4 flex items-start gap-2 rounded-xl border border-red-300 bg-red-50 px-3 py-2.5 text-xs leading-5 text-red-800"
+          >
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+            <span>
+              <span className="block font-medium">上一步没有完成，结果没有更新</span>
+              <span className="mt-0.5 block">{error}</span>
+            </span>
+          </div>
+        ) : null}
         {busy !== "idle" ? (
           <div className="flex min-h-[280px] flex-col items-center justify-center gap-3 text-ink-muted">
             <Loader2 className="h-8 w-8 animate-spin text-moss" />

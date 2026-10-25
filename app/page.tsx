@@ -36,6 +36,14 @@ type StatusPayload = {
 };
 
 /** 把服务端的错误码翻译成用户能操作的提示。 */
+function describeError(error: unknown, fallback: string): string {
+  if (error instanceof ApiError) {
+    const hint = error.hint ? ` ${error.hint}` : "";
+    return `${error.message}${hint}`;
+  }
+  return error instanceof Error ? error.message : fallback;
+}
+
 function toastError(error: unknown, fallback: string) {
   if (error instanceof ApiError) {
     const description = [error.hint, error.detail?.split("\n")[0]].filter(Boolean).join(" · ");
@@ -54,6 +62,8 @@ export default function HomePage() {
   const [result, setResult] = useState<FableOutput | null>(null);
   const [history, setHistory] = useState<HistoryItem[]>([]);
   const [status, setStatus] = useState<StatusPayload | null>(null);
+  /** 上一步失败的原因：常驻显示在结果区，避免「点了没反应还以为没生效」 */
+  const [lastError, setLastError] = useState<string | null>(null);
 
   useEffect(() => {
     setHistory(loadHistory());
@@ -83,6 +93,7 @@ export default function HomePage() {
     setFacts(payload.extracted_facts);
     setExtraction(payload.extraction);
     setResult(null);
+    setLastError(null);
     return { article: payload.article, facts: payload.extracted_facts, extraction: payload.extraction };
   }, [input]);
 
@@ -121,6 +132,8 @@ export default function HomePage() {
         toast.success("关键事实已抽出，可以核对后生成故事");
       }
     } catch (error) {
+      const message = describeError(error, "抽取失败");
+      setLastError(message);
       toastError(error, "抽取失败");
     } finally {
       setBusy("idle");
@@ -135,6 +148,7 @@ export default function HomePage() {
     setBusy("generating");
     try {
       const payload = await generateStory(facts, article);
+      setLastError(null);
       if (payload.fact_check.level === "fail") {
         toast.warning(`故事已生成，但一致性核查未通过（${payload.fact_check.score} 分）`, {
           description: "可在「保真核查」里查看缺失的数字或事件，建议提高保真度后重试。",
@@ -143,6 +157,8 @@ export default function HomePage() {
         toast.success(`故事已生成 · 核查 ${payload.fact_check.score} 分`);
       }
     } catch (error) {
+      const message = describeError(error, "生成失败");
+      setLastError(message);
       toastError(error, "生成失败");
     } finally {
       setBusy("idle");
@@ -157,6 +173,8 @@ export default function HomePage() {
       await generateStory(extracted.facts, extracted.article);
       toast.success("已完成事实抽取并生成故事");
     } catch (error) {
+      const message = describeError(error, "转换失败");
+      setLastError(message);
       toastError(error, "转换失败");
     } finally {
       setBusy("idle");
@@ -204,6 +222,7 @@ export default function HomePage() {
         />
         <ResultView
           busy={busy}
+          error={lastError}
           article={article}
           facts={facts}
           extraction={extraction}

@@ -1,4 +1,9 @@
-import { checkConsistency, collectRepairIssues, withJudge } from "@/lib/consistency";
+import {
+  checkConsistency,
+  collectRepairIssues,
+  repetitionStats,
+  withJudge,
+} from "@/lib/consistency";
 import { buildFidelityPolicy, policySnapshot, type FidelityPolicy } from "@/lib/fidelity";
 import { normalizeForMatch, pickKeyPhrases, pickVerifiedFacts } from "@/lib/grounding";
 import { completeJson, completeText, resolveProvider } from "@/lib/llm";
@@ -357,7 +362,28 @@ export async function generateFable(request: GenerateRequest): Promise<FableOutp
     `[news2fable] 故事 ${story.durationMs ? `${(story.durationMs / 1000).toFixed(1)}s` : ""}${story.text.length} 字（${story.attempts} 次${story.degraded ? "，已降级" : ""}）`,
   );
 
-  let fullStory = story.text;
+  /**
+   * 复读护栏：3B 会陷入「同一句话原样重复几十遍」的死循环，输出很长但信息量为零。
+   * 这种文本在长度/段落数上反而「达标」，不做前置拦截就会一路走到核查里。
+   * 一旦检出就直接换成结构拼接（短但干净），并在告警里说明。
+   */
+  let storyText = story.text;
+  let storyDegraded = story.degraded;
+  const loop = repetitionStats(storyText);
+  if (loop.maxRepeat >= 3 || loop.repeatedRatio > 0.4) {
+    warnings.push(
+      `【复读降级】生成结果里「${loop.sample.slice(0, 24)}」重复了 ${loop.maxRepeat} 次（全文 ${
+        loop.sentenceCount
+      } 句只有 ${Math.round((1 - loop.repeatedRatio) * loop.sentenceCount)} 句是新的），已放弃该版本，改用结构段落拼接。`,
+    );
+    storyText = assembleStory(structure);
+    storyDegraded = true;
+    console.log(
+      `[news2fable] 检出复读：maxRepeat=${loop.maxRepeat} ratio=${loop.repeatedRatio.toFixed(2)}，已回退为结构拼接`,
+    );
+  }
+
+  let fullStory = storyText;
   let report = checkConsistency({
     facts,
     structure,
@@ -380,7 +406,7 @@ export async function generateFable(request: GenerateRequest): Promise<FableOutp
   for (let round = 2; round <= MAX_STORY_ROUNDS; round += 1) {
     const hasFailedCheck = report.checks.some((check) => check.status === "fail");
     const needsRepair =
-      !story.degraded &&
+      !storyDegraded &&
       (localInference
         ? report.level === "fail"
         : report.level === "fail" ||
@@ -506,7 +532,7 @@ export async function generateFable(request: GenerateRequest): Promise<FableOutp
       repaired: structureMeta.repaired,
       regenerated,
       // 骨架降级或故事降级都算 degraded，界面会提示质量下降
-      degraded: story.degraded || structureDegraded,
+      degraded: storyDegraded || structureDegraded,
       duration_ms: Date.now() - started,
       warnings,
     },

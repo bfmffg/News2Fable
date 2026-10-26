@@ -133,11 +133,22 @@ const WEIGHTS: Record<string, number> = {
   phrases: 2,
   // 反向检查：故事里冒出原文根本没有的数字（改错单位/凭空编造）
   invented: 2,
+  // 复读检查：小模型会陷入「同一句话重复几十遍」的死循环
+  repetition: 3,
   grounding: 2,
 };
 
 /** 这些是「事实骨架」，任何一项 fail 都不该被文风分掩盖。 */
-const HARD_CHECKS = new Set(["numbers", "entities", "events", "phrases", "causal", "behavior"]);
+const HARD_CHECKS = new Set([
+  "numbers",
+  "entities",
+  "events",
+  "phrases",
+  "causal",
+  "behavior",
+  "invented",
+  "repetition",
+]);
 
 /* ------------------------------------------------------------------ *
  * 基础工具
@@ -196,6 +207,47 @@ function findInventedNumbers(story: string, articleText: string): InventedNumber
     invented.push({ token, valueExists });
   }
   return invented;
+}
+
+export type RepetitionStats = {
+  /** 同一句话最多重复了几次 */
+  maxRepeat: number;
+  /** 重复句子占全部句子的比例 */
+  repeatedRatio: number;
+  /** 重复最多的那句（用于提示） */
+  sample: string;
+  sentenceCount: number;
+};
+
+/**
+ * 复读检测：小模型（3B 尤其明显）会陷入「同一句话原样重复几十遍」的死循环，
+ * 输出几万字但信息量为零。这种文本长度、段落数都正常，长度类检查完全看不出来，
+ * 必须按句子去重比例单独判。
+ */
+export function repetitionStats(text: string): RepetitionStats {
+  const sentences = text
+    .split(/(?<=[。！？!?])/)
+    .map((item) => item.replace(/\s+/g, "").trim())
+    .filter((item) => item.length >= 6);
+  if (sentences.length < 6) {
+    return { maxRepeat: 1, repeatedRatio: 0, sample: "", sentenceCount: sentences.length };
+  }
+  const counts = new Map<string, number>();
+  for (const sentence of sentences) counts.set(sentence, (counts.get(sentence) ?? 0) + 1);
+  let maxRepeat = 0;
+  let sample = "";
+  for (const [sentence, count] of counts) {
+    if (count > maxRepeat) {
+      maxRepeat = count;
+      sample = sentence;
+    }
+  }
+  return {
+    maxRepeat,
+    repeatedRatio: 1 - counts.size / sentences.length,
+    sample,
+    sentenceCount: sentences.length,
+  };
 }
 
 function ratioScore(status: CheckStatus): number {
@@ -1068,6 +1120,36 @@ export function checkConsistency(input: {
     missing: [],
   });
 
+  /* 9b. 复读：同一句原样重复 = 模型陷入死循环。
+   * 这种文本长度和段落数都正常（甚至比要求还长），长度类检查完全看不出来，
+   * 必须按句子去重比例单独判，而且属于一票否决 —— 复读的文本没有任何信息量。 */
+  const repetition = repetitionStats(fullStory);
+  const looping = repetition.maxRepeat >= 3 || repetition.repeatedRatio > 0.4;
+  const uniqueSentences = Math.round((1 - repetition.repeatedRatio) * repetition.sentenceCount);
+  checks.push({
+    id: "repetition",
+    label: "无复读",
+    status: looping ? "fail" : "pass",
+    detail: looping
+      ? `同一句话最多重复 ${repetition.maxRepeat} 次，${repetition.sentenceCount} 句里只有 ${uniqueSentences} 句是新的：「${quote(
+          repetition.sample,
+          24,
+        )}」`
+      : `句子重复率 ${Math.round(repetition.repeatedRatio * 100)}%，没有成段复读`,
+    ratio: looping ? 0 : 1,
+    missing: [],
+  });
+  if (looping) {
+    issues.push({
+      check: "repetition",
+      kind: "repetition",
+      severity: "fail",
+      fact: `「${quote(repetition.sample, 20)}」这句话重复了 ${repetition.maxRepeat} 次`,
+      story: `全文 ${repetition.sentenceCount} 句，只有 ${uniqueSentences} 句是新的`,
+      hint: "重写全文：每一句都要往前推进情节，已经写过的句子不能再出现。",
+    });
+  }
+
   /**
    * 10. 原文短语复用（span 先行的生成侧验收）。
    *
@@ -1129,6 +1211,19 @@ export function checkConsistency(input: {
       status: "warn",
       detail:
         "抽取到的事实全部未通过原文定位，本次只能检查文风与结构，事实层面的结论不可信；建议重新抽取或换一段正文。",
+      ratio: 0,
+      missing: [],
+    });
+  } else if (totalFactItems === 0) {
+    // 抽取降级（一条事实都没抽出来）时，其余检查全是「0/0 通过」，
+    // 加权平均会算出接近满分 —— 这是最危险的情况：垃圾内容配上 100 分。
+    // 这里显式判 fail，并把话说白：不是「都对」，而是「没得核对」。
+    checks.push({
+      id: "grounding",
+      label: "事实可信度",
+      status: "fail",
+      detail:
+        "本次没有抽出任何可核对的事实（抽取降级），故事内容无法与原文对照，高分不代表正确，请人工核对原文。",
       ratio: 0,
       missing: [],
     });

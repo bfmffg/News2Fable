@@ -619,7 +619,9 @@ export function checkConsistency(input: {
   checks.push({
     id: "invented",
     label: "数字无编造",
-    status: invented.length === 0 ? "pass" : policy.numberPolicy === "verbatim" ? "fail" : "warn",
+    // 编造数字一律判 fail：单位写错会被 repairNumberUnits 机械修掉，
+    // 能走到这里的都是原文真的没有的数字（如凭空写的「增长30%」），不该只给警告。
+    status: invented.length === 0 ? "pass" : "fail",
     detail:
       invented.length === 0
         ? "故事里的数字都能在原文找到对应"
@@ -635,7 +637,7 @@ export function checkConsistency(input: {
     issues.push({
       check: "invented",
       kind: "invented",
-      severity: policy.numberPolicy === "verbatim" ? "fail" : "warn",
+      severity: "fail",
       fact: item.valueExists
         ? `原文有数字 ${item.token.replace(/[^\d.]/g, "")}，但没有「${item.token}」这个单位组合（量级可能被改错）`
         : `原文中不存在「${item.token}」这个数字`,

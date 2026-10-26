@@ -488,6 +488,26 @@ function partJsonSchema(keys: string[]): Record<string, unknown> {
   };
 }
 
+/**
+ * 编辑部署名不是新闻人物。
+ * 新闻正文末尾常有「统筹：姚玉洁 编辑：丁汀 来源：…」，小模型会把这些人名当成实体，
+ * 生成时又会把他们写成故事角色（甚至出现「统筹】姚玉洁补充道」这种乱码）。
+ * 这里按 evidence 里的署名标记直接剔除。
+ */
+const CREDIT_MARKER = /(统筹|责编|责任编辑|编辑|记者|采写|来源|审核|校对|摄影|美编|制图|监制|作者)\s*[:：]/;
+
+function stripCreditEntities(draft: FactDraft): { draft: FactDraft; removed: string[] } {
+  const removed: string[] = [];
+  const entities = draft.entities.filter((entity) => {
+    if (CREDIT_MARKER.test(entity.evidence) || CREDIT_MARKER.test(entity.role)) {
+      removed.push(entity.name);
+      return false;
+    }
+    return true;
+  });
+  return { draft: { ...draft, entities }, removed };
+}
+
 /** 剥掉 value 末尾与 unit 重复的单位。 */
 function normalizeNumberUnits(items: FactDraft["numbers"]): FactDraft["numbers"] {
   return items.map((item) => {
@@ -709,11 +729,16 @@ export async function extractFacts(article: Article): Promise<ExtractionResult> 
     model = result.model;
     previousRaw = result.raw.slice(0, 2500);
 
-    const verified = verifyDraft(result.data, article.content, { spans });
+    const cleaned = stripCreditEntities(result.data);
+    if (cleaned.removed.length > 0) {
+      warnings.push(`已剔除 ${cleaned.removed.length} 个编辑部署名（${cleaned.removed.join("、")}），它们不是新闻人物。`);
+    }
+
+    const verified = verifyDraft(cleaned.draft, article.content, { spans });
     const coverage = verified.facts.grounding.coverage;
     lastUnverified = verified.unverifiedEvidence;
 
-    const spanItems = collectEvidence(result.data);
+    const spanItems = collectEvidence(cleaned.draft);
     // 只统计「真的填了有效编号」的条目：小模型常把原文塞进 span 或编出 S12 这类不存在的编号
     const spanFilled = spanItems.filter((item) => spanIds.has(item.span.trim().toUpperCase())).length;
     const spanInvalid = spanItems.filter((item) => {

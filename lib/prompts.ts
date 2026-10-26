@@ -334,6 +334,62 @@ function modeStyleForFullStory(mode: GenerationMode): string {
   }
 }
 
+/**
+ * 逐段生成（本地小模型专用）。
+ *
+ * 一次写整篇时，3B 写到第三段就忘了第一段要覆盖什么，覆盖率靠运气；
+ * 而且它倾向于反复复读同一句。改成「一段一次调用 + 每段指定必须写到的 1–3 条事实」，
+ * 覆盖率就变成结构性的保证，单段也不会跑飞。
+ */
+export function buildParagraphSystemPrompt(input: {
+  policy: FidelityPolicy;
+  mode: GenerationMode;
+  ageHint?: AgeHint;
+  role: string;
+  index: number;
+  total: number;
+}): string {
+  const name = MODE_NAMES[input.mode];
+  return `你是${name}作者。这次只写【第 ${input.index} 段（共 ${input.total} 段），本段是「${input.role}」】，不要写其他段落。
+
+写作要求：
+1. 只输出这一段正文，纯文本。不要小标题、不要"第N段"、不要解释。
+2. 本段 120–200 字，3–6 句。不要少于 100 字。
+3. 第一句要能接上上一段结尾（不要重复上一段说过的话）。
+4. 【本段必须写到的事实】里每一条都要在正文里出现，数字、人名、机构名照抄，不要改成"很多""不少"。
+5. 不要出现"据悉""记者""报道称""据了解"。
+6. 不要重复同一句话，每句都要往前推进。
+
+【保真度约束】本次保真度 ${input.policy.fidelity}/100，策略：${input.policy.label}。
+${input.policy.constraints.slice(0, 4).join("\n")}
+
+【读者】
+${ageInstruction(input.ageHint, input.policy)}`;
+}
+
+export function buildParagraphUserPrompt(input: {
+  title?: string;
+  role: string;
+  index: number;
+  total: number;
+  goal: string;
+  facts: string[];
+  previousTail?: string;
+  nextHint?: string;
+}): string {
+  const title = input.title?.trim() ? `故事标题：${input.title.trim()}\n` : "";
+  const previous = input.previousTail?.trim()
+    ? `上一段结尾（接着写，不要重复）：「…${input.previousTail.trim()}」\n`
+    : "";
+  const facts = input.facts.length
+    ? `【本段必须写到的事实】\n${input.facts.map((fact) => `- ${fact}`).join("\n")}\n`
+    : "【本段没有硬性事实要求，写场景与情绪即可】\n";
+  const next = input.nextHint ? `写完这一段之后要讲：${input.nextHint}\n` : "";
+  return `${title}${previous}本段任务：${input.goal}
+${facts}${next}
+请直接写第 ${input.index} 段的正文（${input.total} 段中的第 ${input.index} 段，120–200 字）。`;
+}
+
 export function buildFullStorySystemPrompt(input: {
   policy: FidelityPolicy;
   mode: GenerationMode;

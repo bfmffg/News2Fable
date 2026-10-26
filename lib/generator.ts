@@ -1,6 +1,7 @@
 import {
   checkConsistency,
   collectRepairIssues,
+  repairNumberUnits,
   repetitionStats,
   withJudge,
 } from "@/lib/consistency";
@@ -11,6 +12,8 @@ import {
   buildFactCheckJudgeSystemPrompt,
   buildFactCheckJudgeUserPrompt,
   buildFullStoryRepairPrompt,
+  buildParagraphSystemPrompt,
+  buildParagraphUserPrompt,
   buildFullStorySystemPrompt,
   buildFullStoryUserPrompt,
   buildStoryStructureSystemPrompt,
@@ -97,6 +100,41 @@ function validateStructure(
 }
 
 /**
+ * 机械去重：小模型常在相邻段落里原样重复一整句（「港口的热闹…」出现两次）。
+ * 这类重复不改语义，直接删掉后面那次即可，比让它重写可靠得多。
+ * 只处理 15 字以上的句子，短句（「他说」）的重复是正常的。
+ */
+function dedupeSentences(text: string): { text: string; removed: string[] } {
+  const paragraphs = text
+    .split(/\n+/)
+    .map((paragraph) => paragraph.trim())
+    .filter(Boolean);
+  const seen = new Set<string>();
+  const removed: string[] = [];
+  const keptParagraphs: string[] = [];
+
+  for (const paragraph of paragraphs) {
+    const sentences = paragraph
+      .split(/(?<=[。！？!?])/)
+      .map((sentence) => sentence.trim())
+      .filter(Boolean);
+    const keptSentences: string[] = [];
+    for (const sentence of sentences) {
+      const key = sentence.replace(/[\s，。！？!?、；：“”‘’"'（）()「」]/g, "");
+      if (key.length >= 15 && seen.has(key)) {
+        removed.push(sentence);
+        continue;
+      }
+      if (key.length >= 15) seen.add(key);
+      keptSentences.push(sentence);
+    }
+    if (keptSentences.length > 0) keptParagraphs.push(keptSentences.join(""));
+  }
+
+  return { text: keptParagraphs.join("\n\n"), removed };
+}
+
+/**
  * 分段整理：小模型经常把整篇故事写成一段（一千多字不分段），既难读，
  * 也会让「成篇连贯」检查判不通过。这里只按句号重排段落，不改动任何文字。
  */
@@ -166,6 +204,137 @@ function isLocalInference(): boolean {
   } catch {
     return false;
   }
+}
+
+/* ------------------------------------------------------------------ *
+ * 逐段生成（本地小模型）
+ *
+ * 一次写整篇时 3B 写到第三段就忘了前面要覆盖什么，覆盖率靠运气，还容易复读。
+ * 拆成「一段一次调用」，每段只带 1–3 条必须写到的事实，覆盖率就成了结构性保证。
+ * ------------------------------------------------------------------ */
+
+type ParagraphPlan = {
+  index: number;
+  role: string;
+  goal: string;
+  facts: string[];
+};
+
+function factLine(item: { evidence: string }, label: string): string {
+  const evidence = item.evidence.length > 60 ? `${item.evidence.slice(0, 60)}…` : item.evidence;
+  return `${label}（原文：「${evidence}」）`;
+}
+
+/** 把已验证事实分配到 5 段：开端 / 发展 / 转折 / 结果 / 寓意。 */
+function planParagraphs(facts: ExtractedFacts, structure: StoryStructure): ParagraphPlan[] {
+  const entities = facts.entities
+    .filter((item) => item.verified)
+    .map((item) => factLine(item, `人物/机构「${item.name}」`));
+  const events = facts.timeline
+    .filter((item) => item.verified)
+    .map((item) => factLine(item, `事件「${item.time} ${item.event}」`));
+  const numbers = facts.numbers
+    .filter((item) => item.verified)
+    .map((item) => factLine(item, `数字 ${item.value}${item.unit}`));
+  const disputes = facts.disputes
+    .filter((item) => item.verified)
+    .map((item) => factLine(item, `争议「${item.topic}」，立场：${item.positions.join(" / ")}`));
+
+  const buckets: string[][] = [[], [], [], []];
+  // 人物先出场，事件和数字顺着叙事推进铺开，争议放在转折段
+  entities.slice(0, 2).forEach((item) => buckets[0].push(item));
+  entities.slice(2, 4).forEach((item) => buckets[1].push(item));
+  if (events[0]) buckets[1].push(events[0]);
+  if (numbers[0]) buckets[1].push(numbers[0]);
+  disputes.slice(0, 1).forEach((item) => buckets[2].push(item));
+  events.slice(1, 2).forEach((item) => buckets[2].push(item));
+  numbers.slice(1, 2).forEach((item) => buckets[2].push(item));
+  events.slice(2).forEach((item) => buckets[3].push(item));
+  numbers.slice(2).forEach((item) => buckets[3].push(item));
+  entities.slice(4).forEach((item) => buckets[3].push(item));
+
+  return [
+    { index: 1, role: "开端", goal: structure.beginning, facts: buckets[0] },
+    { index: 2, role: "发展", goal: structure.conflict, facts: buckets[1] },
+    { index: 3, role: "转折", goal: "把矛盾推到最紧张的地方，让不同立场的人都说话", facts: buckets[2] },
+    { index: 4, role: "结果", goal: structure.resolution, facts: buckets[3] },
+    { index: 5, role: "寓意", goal: `点出寓意（意思接近：${structure.moral}），不要照抄这句话`, facts: [] },
+  ];
+}
+
+async function writeStoryByParagraph(input: {
+  structure: StoryStructure;
+  facts: ExtractedFacts;
+  policy: FidelityPolicy;
+  mode: GenerateRequest["mode"];
+  ageHint?: GenerateRequest["age_hint"];
+  title?: string;
+}): Promise<{
+  text: string;
+  attempts: number;
+  degraded: boolean;
+  warnings: string[];
+  durationMs: number;
+}> {
+  const started = Date.now();
+  const plan = planParagraphs(input.facts, input.structure);
+  const paragraphs: string[] = [];
+  const warnings: string[] = [];
+  let attempts = 0;
+
+  for (const step of plan) {
+    const previousTail = paragraphs.length
+      ? paragraphs[paragraphs.length - 1].slice(-70)
+      : undefined;
+    try {
+      const result = await completeText({
+        systemPrompt: buildParagraphSystemPrompt({
+          policy: input.policy,
+          mode: input.mode,
+          ageHint: input.ageHint,
+          role: step.role,
+          index: step.index,
+          total: plan.length,
+        }),
+        userPrompt: buildParagraphUserPrompt({
+          title: input.title,
+          role: step.role,
+          index: step.index,
+          total: plan.length,
+          goal: step.goal,
+          facts: step.facts,
+          previousTail,
+          nextHint: plan[step.index]?.role,
+        }),
+        temperature: Math.min(0.9, input.policy.temperature + 0.06),
+        minChars: 80,
+        maxTokens: 420,
+        maxAttempts: 1,
+        label: `第 ${step.index} 段`,
+      });
+      attempts += result.attempts;
+      const text = sanitizeStoryText(result.text);
+      if (text.length >= 60) {
+        paragraphs.push(text);
+      } else {
+        warnings.push(`第 ${step.index} 段（${step.role}）太短，已跳过。`);
+      }
+    } catch (error) {
+      warnings.push(
+        `第 ${step.index} 段（${step.role}）生成失败，已跳过：${
+          error instanceof Error ? error.message.slice(0, 60) : "未知错误"
+        }`,
+      );
+    }
+  }
+
+  return {
+    text: paragraphs.join("\n\n"),
+    attempts,
+    degraded: paragraphs.length < 3,
+    warnings,
+    durationMs: Date.now() - started,
+  };
 }
 
 /**
@@ -349,17 +518,30 @@ export async function generateFable(request: GenerateRequest): Promise<FableOutp
     warnings.push("模型没有给出角色映射，故事会直接用真实名称叙述（小模型常见，可在界面「角色映射」处看到空缺）。");
   }
 
-  const story = await writeFullStory({
-    structure,
-    facts: usableFacts,
-    policy,
-    mode: request.mode,
-    ageHint: request.age_hint,
-    keyPhrases,
-  });
+  /**
+   * 本地小模型走逐段生成：每段只带 1–3 条必须写到的事实，覆盖率是结构性的，
+   * 也不容易出现「写到第三段就跑飞」。云端模型能力足够，仍然一次成篇。
+   */
+  const story = localModel
+    ? await writeStoryByParagraph({
+        structure,
+        facts: usableFacts,
+        policy,
+        mode: request.mode,
+        ageHint: request.age_hint,
+        title: title || usableFacts.headline,
+      })
+    : await writeFullStory({
+        structure,
+        facts: usableFacts,
+        policy,
+        mode: request.mode,
+        ageHint: request.age_hint,
+        keyPhrases,
+      });
   warnings.push(...story.warnings);
   console.log(
-    `[news2fable] 故事 ${story.durationMs ? `${(story.durationMs / 1000).toFixed(1)}s` : ""}${story.text.length} 字（${story.attempts} 次${story.degraded ? "，已降级" : ""}）`,
+    `[news2fable] 故事 ${story.durationMs ? `${(story.durationMs / 1000).toFixed(1)}s` : ""}${story.text.length} 字（${story.attempts} 次${story.degraded ? "，已降级" : ""}${localModel ? "，逐段" : ""}）`,
   );
 
   /**
@@ -383,6 +565,42 @@ export async function generateFable(request: GenerateRequest): Promise<FableOutp
     );
   }
 
+  /**
+   * 数字机械兜底（B）：故事里写了「8 万万元」这类单位错误时，直接换成原文的写法。
+   * 只做「同一数字、单位不同、且原文只有一种写法」的无歧义替换，不生成任何新内容，
+   * 所以不会引入新事实，但能把量级错误这一类问题清零。
+   */
+  const articleText = request.article
+    ? `${request.article.title}\n${request.article.content}`
+    : undefined;
+  const numberFix = repairNumberUnits(storyText, articleText ?? `${facts.core_event}\n${facts.numbers.map((item) => item.evidence).join("\n")}`);
+  if (numberFix.changes.length > 0) {
+    storyText = numberFix.text;
+    warnings.push(
+      `已机械修正 ${numberFix.changes.length} 处数字单位：${numberFix.changes
+        .map((item) => `${item.from} → ${item.to}`)
+        .join("、")}`,
+    );
+    console.log(
+      `[news2fable] 数字兜底修正 ${numberFix.changes.length} 处：${numberFix.changes
+        .map((item) => `${item.from}→${item.to}`)
+        .join("、")}`,
+    );
+  }
+
+  // 机械去重：删掉相邻段落里原样重复的长句（不改语义，比重新生成可靠）
+  const dedupe = dedupeSentences(storyText);
+  if (dedupe.removed.length > 0) {
+    storyText = dedupe.text;
+    warnings.push(
+      `已删除 ${dedupe.removed.length} 处重复句：${dedupe.removed
+        .slice(0, 2)
+        .map((item) => `「${item.slice(0, 20)}…」`)
+        .join("、")}`,
+    );
+    console.log(`[news2fable] 去重删除 ${dedupe.removed.length} 句`);
+  }
+
   let fullStory = storyText;
   let report = checkConsistency({
     facts,
@@ -390,7 +608,7 @@ export async function generateFable(request: GenerateRequest): Promise<FableOutp
     fullStory,
     policy,
     mode: request.mode,
-    articleText: request.article ? `${request.article.title}\n${request.article.content}` : undefined,
+    articleText,
   });
   let storyAttempts = story.attempts;
   let regenerated = false;
@@ -447,7 +665,7 @@ export async function generateFable(request: GenerateRequest): Promise<FableOutp
         fullStory: candidate,
         policy,
         mode: request.mode,
-        articleText: request.article ? `${request.article.title}\n${request.article.content}` : undefined,
+        articleText,
       });
       // 只在真的变好时替换：先比总分，再比事实骨架的失败项数量，避免「分数一样但事实更差」
       const improved =

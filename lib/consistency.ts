@@ -250,6 +250,49 @@ export function repetitionStats(text: string): RepetitionStats {
   };
 }
 
+/**
+ * 机械修正数字单位：故事写了原文没有的「数字+单位」，但同一个数字在原文里
+ * 以另一种单位出现过（8 万万元 vs 8 万亿元）时，直接把单位换成原文的写法。
+ *
+ * 只做这一种「无歧义替换」：同一个数字在原文里必须只有一种单位，否则不动。
+ * 这里不生成任何新内容 —— 数字对不上却又不确定该改成什么的，交给核查去报。
+ */
+export function repairNumberUnits(
+  story: string,
+  articleText: string,
+): { text: string; changes: Array<{ from: string; to: string }> } {
+  // 整段数字表达式（含连续量级）：8万万元 / 8万亿元 / 16.4% / 20个 / 2026年
+  const expression = /\d+(?:\.\d+)?(?:万亿|亿元|万人|万个|亿|万|千|%|‰|个|年|月|日|天|小时|分钟|次|名|位|家|条|元)+/g;
+  const articleExpressions = normalizeForMatch(articleText).match(expression) ?? [];
+
+  const byValue = new Map<string, Set<string>>();
+  for (const item of articleExpressions) {
+    const value = item.match(/^\d+(?:\.\d+)?/)?.[0];
+    if (!value) continue;
+    const set = byValue.get(value) ?? new Set<string>();
+    set.add(item);
+    byValue.set(value, set);
+  }
+
+  const changes: Array<{ from: string; to: string }> = [];
+  const text = story.replace(expression, (match) => {
+    const value = match.match(/^\d+(?:\.\d+)?/)?.[0];
+    if (!value) return match;
+    const candidates = byValue.get(value);
+    if (!candidates || candidates.size === 0) return match;
+    // 同一数字在原文有多种写法（标题写「8万亿」、正文写「8万亿元」）时，
+    // 只要它们互为前缀（差别只在尾部单位），就取最长的那个；否则不动，避免改出新错。
+    const list = [...candidates].sort((a, b) => b.length - a.length);
+    const target = list[0];
+    if (!list.every((item) => target.startsWith(item) || item.startsWith(target))) return match;
+    if (target === match) return match;
+    changes.push({ from: match, to: target });
+    return target;
+  });
+
+  return { text, changes };
+}
+
 function ratioScore(status: CheckStatus): number {
   if (status === "pass") return 1;
   if (status === "warn") return 0.55;
@@ -498,6 +541,11 @@ export function checkConsistency(input: {
   const skipNote = (skipped: number, label: string) =>
     skipped > 0 ? `；另有 ${skipped} 条${label}未通过原文定位，未计入` : "";
 
+  /* 原文参考文本：数字/实体等「原文里有没有」的判断都基于它 */
+  const referenceText =
+    input.articleText?.trim() ||
+    [facts.core_event, ...facts.entities.map((e) => e.evidence), ...facts.numbers.map((n) => n.evidence)].join("\n");
+
   /* 1. 数字：逐字策略必须出现阿拉伯数字；解释/意象策略允许中文写法与映射回指 */
   const trustedNumbers = facts.numbers.filter((item) => item.verified);
   const numberMissing: string[] = [];
@@ -540,13 +588,21 @@ export function checkConsistency(input: {
     trustedNumbers.length === 0 ? 1 : 1 - numberMissing.length / trustedNumbers.length;
   const numberThreshold =
     policy.numberPolicy === "verbatim" ? 1 : policy.numberPolicy === "explained" ? 0.6 : 0.34;
+  // 「原文明显有数字，但一条都没抽到」时不能算通过 —— 那只是没得核对，
+  // 否则界面会出现「数字保真 ✅ / 原文没有可核查数字」这种误导性的满分。
+  const articleHasDigits = /\d/.test(referenceText);
+  const numbersUntested = trustedNumbers.length === 0 && articleHasDigits;
   checks.push({
     id: "numbers",
     label: "数字保真",
-    status:
-      trustedNumbers.length === 0 ? "pass" : statusFromRatio(numberRatio, numberThreshold),
-    detail:
-      trustedNumbers.length === 0
+    status: numbersUntested
+      ? "warn"
+      : trustedNumbers.length === 0
+        ? "pass"
+        : statusFromRatio(numberRatio, numberThreshold),
+    detail: numbersUntested
+      ? "原文里明明有数字，但本次没有抽出可核对的数字，这项检查没有生效（不是「数字都对」）。"
+      : trustedNumbers.length === 0
         ? facts.numbers.length > 0
           ? "原文数字均未通过定位，本次不作为硬性要求"
           : "原文没有可核查数字"
@@ -559,9 +615,6 @@ export function checkConsistency(input: {
    * 「数字必须出现」管不住「单位被改错」——原文「8 万亿元」被写成「8 万万元」，
    * 数字核心 8 明明在，但量级差了一万倍。这里按 数字+单位 成对比较，
    * 只要故事里的组合在原文里找不到，就说明模型改错或编造了。 */
-  const referenceText =
-    input.articleText?.trim() ||
-    [facts.core_event, ...facts.entities.map((e) => e.evidence), ...facts.numbers.map((n) => n.evidence)].join("\n");
   const invented = findInventedNumbers(fullStory, referenceText);
   checks.push({
     id: "invented",

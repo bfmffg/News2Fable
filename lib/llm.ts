@@ -12,7 +12,7 @@ export { LlmError };
  * 只约束输出类型 T：schema 允许带 `.default()`（输入侧可选、输出侧必填），
  * 否则 `ZodType<T>` 会把 Input 默认成 Output，导致带 default 的 schema 无法传入。
  */
-type OutputSchema<T> = ZodType<T, ZodTypeDef, unknown>;
+export type OutputSchema<T> = ZodType<T, ZodTypeDef, unknown>;
 
 /** 模型输出既不是合法 JSON、也不满足 Zod / 业务约束时抛出。 */
 export class StructuredOutputError extends Error {

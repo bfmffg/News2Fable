@@ -34,6 +34,71 @@ function percent(value: number): string {
 const SPAN_RULES = `【span 先行】原文按编号给出，编号只有 S1、S2… 一直到最后一个片段，不存在更大的编号。每条事实先选一个编号写进 span（只填编号本身，不要填原文，也不要自己编编号；不确定就留 ""），再从该片段里连续复制 evidence；一个片段放不下就拆成两条。`;
 
 /**
+ * 分字段抽取（本地小模型专用）。
+ *
+ * 为什么要拆：3B 一次填 6 个数组时几乎必然出错（实体给空数组、把 16.4% 当成实体、
+ * evidence 只写一个数字）。实测同一篇文章、同一个模型，只让它抽 entities 时能准确给出
+ * 人和机构 + 逐字 evidence。所以把「一次填 6 个格子」拆成「一次填 1–2 个格子」，
+ * 每步的 JSON 结构简单到小模型也能照做。
+ */
+const SPLIT_PARTS = {
+  overview: {
+    fields: "headline / core_event",
+    task: `这一步只做两件事：
+1. headline：一句话标题（不超过 20 字）。
+2. core_event：2-3 句客观陈述，说明发生了什么事。`,
+  },
+  entities: {
+    fields: "entities",
+    task: `这一步只找「人 / 机构 / 组织」（如 詹宇波、上海社会科学院经济研究所、中国）。
+数字、百分比、金额、时间、事件、地点【都不要】写进 entities。
+每个实体给 name（照抄原文）、type（person / organization / group / place）、evidence（原文中连续的一句，至少 10 字）。
+找不到就输出 {"entities":[]}，不要编。`,
+  },
+  facts: {
+    fields: "numbers / timeline",
+    task: `这一步只做两件事：
+1. numbers：原文里出现的数字（16.4%、8万亿元、22%、20 个…）。value 照抄原文写法，unit 填单位（%、万亿元、个），meaning 一句话说明这个数字指什么。
+2. timeline：带时间的动作或变化（"2023年起"、"下周一"…）。time 照抄原文的时间说法。
+   【不要把数字写进 timeline，也不要把事件写进 numbers。】`,
+  },
+  relations: {
+    fields: "causal_links / disputes",
+    task: `这一步只做两件事：
+1. causal_links：原文明确写出的因果（"因为…所以…"、"…是为了…"）。cause 和 effect 分开写，只写原文说过的，不要自己推理。
+2. disputes：原文里出现分歧的话题。positions 只能写原文真的出现过的立场，只有一方发声就只写一方，【不要替另一方编立场】。`,
+  },
+} as const;
+
+export type SplitExtractionPart = keyof typeof SPLIT_PARTS;
+
+export function buildSplitExtractionSystemPrompt(part: SplitExtractionPart): string {
+  const config = SPLIT_PARTS[part];
+  return `你是新闻事实抽取器：只抄原文，不评论、不推断、不写故事。
+
+铁律：
+1. evidence 必须是原文里【连续、逐字】的一段（10–60 字），不改词、不调序、不用省略号。
+2. 原文没写的：字符串给 ""，数组给 []。宁可少写，也不要编。
+3. 只输出 ${config.fields} 这几个字段，不要输出其他字段。
+
+${config.task}
+
+只输出 JSON，不要解释。`;
+}
+
+export function buildSplitExtractionUserPrompt(input: {
+  part: SplitExtractionPart;
+  title?: string;
+  content: string;
+  spanText?: string;
+}): string {
+  const title = input.title?.trim() ? `标题：${input.title.trim()}\n` : "";
+  const body = input.spanText ?? input.content;
+  const source = input.spanText ? "【原文片段】" : "【原文】";
+  return `${title}${source}\n${body}\n\n请按要求输出 ${SPLIT_PARTS[input.part].fields} 的 JSON。`;
+}
+
+/**
  * 本地模型友好版提示词：短句 + 一条正例 + 两条反例。
  * 小模型对长段落服从度差，规则越短越容易被遵守，所以这里刻意压到 6 条以内。
  */

@@ -12,11 +12,15 @@ import {
   verifyDraft,
   type ArticleSpan,
 } from "@/lib/grounding";
-import { completeJson } from "@/lib/llm";
+import { z } from "zod";
+import { completeJson, resolveProvider, type OutputSchema } from "@/lib/llm";
 import {
   buildFactExtractionRetryPrompt,
   buildFactExtractionSystemPrompt,
   buildFactExtractionUserPrompt,
+  buildSplitExtractionSystemPrompt,
+  buildSplitExtractionUserPrompt,
+  type SplitExtractionPart,
 } from "@/lib/prompts";
 import {
   ArticleSchema,
@@ -404,6 +408,182 @@ export type ExtractionResult = {
  */
 const MAX_EXTRACT_ROUNDS = 2;
 
+/* ------------------------------------------------------------------ *
+ * 分字段抽取（本地小模型专用）
+ *
+ * 一次填 6 个数组对 3B 太难：实测它会给出空 entities、把 16.4% 当成实体、
+ * evidence 只写一个数字。拆成 3 次调用、每次只填 1–2 个格子后，同一个模型
+ * 能准确给出「詹宇波 / 上海社会科学院经济研究所」+ 逐字 evidence。
+ * 代价是 3 次调用（串行），但每次输出都短，总耗时和原来两轮重试差不多。
+ * ------------------------------------------------------------------ */
+
+const ENTITY_DRAFT_SCHEMA = FactDraftSchema.shape.entities.element;
+
+const SPLIT_FIELD_KEYS: Record<SplitExtractionPart, string[]> = {
+  overview: ["headline", "core_event"],
+  entities: ["entities"],
+  facts: ["numbers", "timeline"],
+  relations: ["causal_links", "disputes"],
+};
+
+const SPLIT_ZOD_SCHEMAS = {
+  overview: z.object({
+    headline: z.string().min(1),
+    core_event: z.string().min(1),
+  }),
+  // 实体用「轻量 schema」：只要 name/type/evidence。
+  // 加上 role/span 后 3B 的耗时翻倍且更容易失败，这两个字段本来也可以后补。
+  entities: z.object({
+    entities: z.array(
+      z.object({
+        name: z.string().min(1),
+        type: ENTITY_DRAFT_SCHEMA.shape.type,
+        evidence: z.string(),
+      }),
+    ),
+  }),
+  facts: z.object({
+    numbers: FactDraftSchema.shape.numbers,
+    timeline: FactDraftSchema.shape.timeline,
+  }),
+  relations: z.object({
+    causal_links: FactDraftSchema.shape.causal_links,
+    disputes: FactDraftSchema.shape.disputes,
+  }),
+};
+
+const EXTRACT_PROPERTIES = EXTRACT_FACTS_JSON_SCHEMA.properties as unknown as Record<
+  string,
+  unknown
+>;
+
+const ENTITY_LIGHT_JSON_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  properties: {
+    entities: {
+      type: "array",
+      maxItems: 8,
+      items: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          name: { type: "string", maxLength: 40 },
+          type: { type: "string", enum: ["person", "organization", "place", "group", "other"] },
+          evidence: { type: "string", maxLength: 120 },
+        },
+        required: ["name", "type", "evidence"],
+      },
+    },
+  },
+  required: ["entities"],
+};
+
+function partJsonSchema(keys: string[]): Record<string, unknown> {
+  return {
+    type: "object",
+    additionalProperties: false,
+    properties: Object.fromEntries(keys.map((key) => [key, EXTRACT_PROPERTIES[key]])),
+    required: keys,
+  };
+}
+
+/** 剥掉 value 末尾与 unit 重复的单位。 */
+function normalizeNumberUnits(items: FactDraft["numbers"]): FactDraft["numbers"] {
+  return items.map((item) => {
+    const unit = (item.unit ?? "").trim();
+    let value = (item.value ?? "").trim();
+    if (unit && value.length > unit.length && value.endsWith(unit)) {
+      value = value.slice(0, -unit.length).trim();
+    }
+    return { ...item, value: value || item.value, unit };
+  });
+}
+
+/** 分字段抽取：每步只填 1–2 个字段，单步失败只丢那部分，不影响其他字段。 */
+async function extractDraftSplit(input: {
+  article: Article;
+  spanText?: string;
+}): Promise<{
+  draft: FactDraft;
+  warnings: string[];
+  attempts: number;
+  provider: string;
+  model: string;
+}> {
+  const warnings: string[] = [];
+  const collected: Record<string, unknown> = {};
+  let attempts = 0;
+  let provider = "";
+  let model = "";
+
+  const runPart = async <T>(
+    part: SplitExtractionPart,
+    schema: OutputSchema<T>,
+    options: { jsonSchema?: Record<string, unknown>; maxTokens?: number } = {},
+  ): Promise<Partial<T> | null> => {
+    try {
+      const result = await completeJson<T>({
+        schemaName: `Extract_${part}`,
+        schema,
+        jsonSchema: options.jsonSchema ?? partJsonSchema(SPLIT_FIELD_KEYS[part]),
+        systemPrompt: buildSplitExtractionSystemPrompt(part),
+        userPrompt: buildSplitExtractionUserPrompt({
+          part,
+          title: input.article.title,
+          content: input.article.content,
+          // 分字段模式下不传 span 编号片段：实测编号会让 3B 把注意力放到「选片段」上，
+          // 反而抽不出实体。span 本来就只是提示，这里直接给干净正文。
+        }),
+        temperature: 0.1,
+        // 每步输出都短，700 token 足够；超过就是在复读
+        maxTokens: options.maxTokens ?? 700,
+      });
+      attempts += result.attempts;
+      provider = result.provider;
+      model = result.model;
+      return result.data;
+    } catch (error) {
+      warnings.push(
+        `【分字段抽取】${part} 这一步没有通过校验，对应字段留空：${(error as Error).message.slice(0, 80)}`,
+      );
+      console.log(`[news2fable] 分字段抽取 ${part} 失败：${(error as Error).message.slice(0, 120)}`);
+      return null;
+    }
+  };
+
+  const overview = await runPart("overview", SPLIT_ZOD_SCHEMAS.overview);
+  if (overview) Object.assign(collected, overview);
+  const entities = await runPart("entities", SPLIT_ZOD_SCHEMAS.entities, {
+    jsonSchema: ENTITY_LIGHT_JSON_SCHEMA,
+    maxTokens: 500,
+  });
+  if (entities?.entities) {
+    // 轻量 schema 没有 role/span，这里补空串，后续 FactDraft 结构才完整
+    collected.entities = entities.entities.map((item) => ({ ...item, role: "", span: "" }));
+  }
+  const facts = await runPart("facts", SPLIT_ZOD_SCHEMAS.facts);
+  if (facts) Object.assign(collected, facts);
+  const relations = await runPart("relations", SPLIT_ZOD_SCHEMAS.relations);
+  if (relations) Object.assign(collected, relations);
+
+  const firstParagraph = input.article.content.split(/\n+/).find((line) => line.trim()) ?? "";
+  const draft: FactDraft = {
+    headline: (collected.headline as string) || input.article.title,
+    core_event: (collected.core_event as string) || firstParagraph.slice(0, 200),
+    entities: (collected.entities as FactDraft["entities"]) ?? [],
+    // 小模型常把单位同时写进 value 和 unit（value="16.4%" + unit="%" → "16.4%%"），
+    // 这里把 value 末尾重复的单位剥掉，否则界面和数字匹配都会被这个重复单位带偏。
+    numbers: normalizeNumberUnits((collected.numbers as FactDraft["numbers"]) ?? []),
+    timeline: (collected.timeline as FactDraft["timeline"]) ?? [],
+    causal_links: (collected.causal_links as FactDraft["causal_links"]) ?? [],
+    disputes: (collected.disputes as FactDraft["disputes"]) ?? [],
+    uncertain: (collected.uncertain as FactDraft["uncertain"]) ?? [],
+  };
+
+  return { draft, warnings, attempts, provider, model };
+}
+
 /**
  * 抽取彻底失败时的降级产物：只有 headline + core_event，没有任何可核对的事实。
  * 宁可给一个「能看完流程但质量很低」的结果，也不要 422 让用户什么也看不到。
@@ -463,39 +643,61 @@ export async function extractFacts(article: Article): Promise<ExtractionResult> 
   let previousRaw = "";
   let lastUnverified: string[] = [];
 
-  for (let round = 1; round <= maxRounds; round += 1) {
+  // 本地模型走「分字段抽取」：一次只填 1–2 个字段，3B 才做得对。
+  // 分字段已经拆成 3 次调用，再叠重抽会变成 6 次，所以只跑 1 轮。
+  const useSplit = (() => {
+    try {
+      return resolveProvider() === "local";
+    } catch {
+      return false;
+    }
+  })();
+  const roundsToRun = useSplit ? 1 : maxRounds;
+
+  for (let round = 1; round <= roundsToRun; round += 1) {
     rounds = round;
 
-    let result;
+    let result: { data: FactDraft; attempts: number; provider: string; model: string; raw: string };
     try {
-      result = await completeJson<FactDraft>({
-        schemaName: "FactDraft",
-        schema: FactDraftSchema,
-        jsonSchema: EXTRACT_FACTS_JSON_SCHEMA,
-        systemPrompt: buildFactExtractionSystemPrompt({ spanMode: useSpans }),
-        userPrompt:
-          round === 1
-            ? buildFactExtractionUserPrompt({
-                title: article.title,
-                content: article.content,
-                spanText,
-              })
-            : buildFactExtractionRetryPrompt({
-                title: article.title,
-                content: article.content,
-                unverified: lastUnverified,
-                previous: previousRaw,
-                spanText,
-              }),
-        // 抽取要稳定，不要创意
-        temperature: 0.1,
-        // 事实清单是短 JSON；封顶 1500 token，防止小模型复读把一次抽取拖到几分钟
-        maxTokens: 1500,
-        validate: validateDraft,
-      });
+      if (useSplit) {
+        const split = await extractDraftSplit({ article, spanText });
+        warnings.push(...split.warnings);
+        result = {
+          data: split.draft,
+          attempts: split.attempts,
+          provider: split.provider,
+          model: split.model,
+          raw: "",
+        };
+      } else {
+        result = await completeJson<FactDraft>({
+          schemaName: "FactDraft",
+          schema: FactDraftSchema,
+          jsonSchema: EXTRACT_FACTS_JSON_SCHEMA,
+          systemPrompt: buildFactExtractionSystemPrompt({ spanMode: useSpans }),
+          userPrompt:
+            round === 1
+              ? buildFactExtractionUserPrompt({
+                  title: article.title,
+                  content: article.content,
+                  spanText,
+                })
+              : buildFactExtractionRetryPrompt({
+                  title: article.title,
+                  content: article.content,
+                  unverified: lastUnverified,
+                  previous: previousRaw,
+                  spanText,
+                }),
+          // 抽取要稳定，不要创意
+          temperature: 0.1,
+          // 事实清单是短 JSON；封顶 1500 token，防止小模型复读把一次抽取拖到几分钟
+          maxTokens: 1500,
+          validate: validateDraft,
+        });
+      }
     } catch (error) {
       // completeJson 内部已经重试过一次；这里再失败就不再耗时间，直接走降级。
-      // 3B 遇到数字密集的文章经常把数字当实体、evidence 只写一个数字，两轮都过不了校验。
       console.log(
         `[news2fable] 第 ${round} 轮抽取未通过校验：${(error as Error).message.slice(0, 160)}`,
       );
@@ -576,7 +778,8 @@ export async function extractFacts(article: Article): Promise<ExtractionResult> 
       )}%（目标 ${Math.round(accept * 100)}%）。已保留定位率最高的一轮：${unverifiedCount} 条未定位事实会标黄，并在生成阶段被排除。`,
     );
   }
-  if (useSpans && best.spanTotal > 0 && best.spanFilled * 2 < best.spanTotal) {
+  // 分字段模式刻意不传 span 编号（会把 3B 带偏），所以不报「没遵守 span 先行」
+  if (!useSplit && useSpans && best.spanTotal > 0 && best.spanFilled * 2 < best.spanTotal) {
     warnings.push(
       `模型没有完全遵守 span 先行：${best.spanFilled}/${best.spanTotal} 条事实标注了有效片段编号${
         best.spanInvalid > 0 ? `（另有 ${best.spanInvalid} 条编号不存在，已忽略）` : ""
